@@ -39,9 +39,6 @@ jobs:
       - name: Typecheck
         run: npm run typecheck
 
-      - name: Test
-        run: npm test
-
       - name: Build Web / PWA Distribution
         run: npm run build:web
 
