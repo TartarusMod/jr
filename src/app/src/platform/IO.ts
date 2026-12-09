@@ -552,7 +552,7 @@ export default class IO {
         });
     }
 
-    static async loadProjectFromSjr (b64data: string) {
+    static async loadProjectFromSjr (b64data: string): Promise<unknown> {
         // Enforce 50 MB compressed size limit (~67MB base64 string)
         const MAX_COMPRESSED_BYTES = 50 * 1024 * 1024;
         const b64len = (typeof b64data === 'string')
@@ -914,14 +914,21 @@ export default class IO {
 
         await Promise.all(assetPromises);
 
-        // All assets extracted and persisted safely — now create the project row
-        await new Promise<void>(function (resolve) {
+        // All assets extracted and persisted safely — now create the project row.
+        // Return its database ID so the bridge can open this exact imported project.
+        return await new Promise<unknown>(function (resolve, reject) {
             IO.uniqueProjectName(jsonData as unknown as Parameters<typeof IO.uniqueProjectName>[0], function (jd) {
                 var jdr = jd as { thumbnail?: unknown };
                 if (!jdr.thumbnail) {
                     jdr.thumbnail = JSON.stringify({ pagecount: 1, md5: '' });
                 }
-                IO.createProject(jd as unknown as ProjectRecord, function () { resolve(); });
+                IO.createProject(jd as unknown as ProjectRecord, function (newProjectId: unknown) {
+                    if (!newProjectId || Number(newProjectId) <= 0) {
+                        reject(new Error('The imported project could not be saved.'));
+                        return;
+                    }
+                    resolve(newProjectId);
+                });
             });
         });
     }
@@ -1047,7 +1054,7 @@ declare global {
     interface Window {
         __ioDebug?: {
             zipProject: (ref: string, fcn: (contents: string) => void) => void;
-            loadProjectFromSjr: (b64data: string) => void;
+            loadProjectFromSjr: (b64data: string) => Promise<unknown>;
             loadProjectsFromSqlite: (buffer: ArrayBuffer) => Promise<number>;
         };
     }
