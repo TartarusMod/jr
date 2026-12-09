@@ -1,1062 +1,1537 @@
-import JSZip from 'jszip';
-import initSqlJs, { type SqlJsStatic } from 'sql.js';
+//////////////////////////////////////
+//  General UI Layout
+/////////////////////////////////////
 
-import PlatformBridge from './PlatformBridge.js';
-import MediaLib from './MediaLib.js';
-import {setCanvasSize, drawThumbnail, utf8ToBase64, base64ToUtf8} from '../utils/lib';
-import SVG2Canvas from '../utils/SVG2Canvas';
+import ScratchJr from '../ScratchJr';
+import BlockSpecs from '../blocks/BlockSpecs';
+import Alert from './Alert';
+import Project from './Project';
+import Thumbs from './Thumbs';
+import Palette from './Palette';
+import type Sprite from '../engine/Sprite';
+import type Page from '../engine/Page';
+import Grid from './Grid';
+import Stage from '../engine/Stage';
+import ScriptsPane from './ScriptsPane';
+import Undo from './Undo';
+import Library from './Library';
+import PlatformBridge from '../../platform/PlatformBridge';
+import IO from '../../platform/IO';
+import MediaLib from '../../platform/MediaLib';
+import Paint from '../../painteditor/Paint';
+import Events from '../../utils/Events';
+import Localization from '../../utils/Localization';
+import ScratchAudio from '../../utils/ScratchAudio';
+import { getModelRefAs } from '../modelRegistry';
+import {frame, gn, localx, newHTML, scaleMultiplier, getIdFor,
+    newTextInput, getDocumentWidth, getDocumentHeight, setProps, globalx, applyResponsiveFrameScale} from '../../utils/lib';
+import { CURATED_FONTS } from '../../utils/FontList';
+import type { SjrFont } from '../../utils/FontList';
 
-const database = 'projects';
-const collectLibraryAssets = false;
+// Named-form access: document.forms.projectname.myproject
+const namedForms = document.forms as unknown as Record<string, HTMLFormElement & Record<string, HTMLInputElement>>;
 
-// Project file format version for backward compatibility with .sjr exports and database schema
-export const PROJECT_FORMAT_VERSION = 'iOSv01';
+let projectNameTextInput: (HTMLInputElement & { oldvalue: string }) | null = null;
+let info: HTMLElement | null = null;
+let okclicky: HTMLElement | null = null;
+let infoBoxOpen = false;
 
-// Project row bag as passed between the lobby/editor and the projects table.
-// All fields optional: callers construct partial bags and JSON bags are
-// structurally compatible (Record<string, unknown>).
-interface ProjectRecord {
-    name?: string;
-    version?: string;
-    deleted?: string;
-    isgift?: string;
-    json?: unknown;
-    thumbnail?: unknown;
-    id?: string;
-    mtime?: string;
-}
+export default class UI {
+    // Static DOM handles
+    static nextpage: HTMLElement;
+    static prevpage: HTMLElement;
 
-// Sharing state
-let zipFile: JSZip | null = null;
-let zipFileName = '';
-let shareName = '';
-
-export default class IO {
-    static get zipFileName () {
-        return zipFileName;
+    static get infoBoxOpen () {
+        return infoBoxOpen;
+    }
+    
+    static layout () {
+        UI.topSection();
+        UI.middleSection();
+        UI.BottomSection();
+        UI.fullscreenControls();
+        UI.createFormForText(frame);
+        ScratchJr.setupKeypad();
+        ScratchJr.setupEditableField();
+        UI.aspectRatioAdjustment();
+        if (typeof window !== 'undefined') {
+            window.removeEventListener('resize', UI.aspectRatioAdjustment);
+            window.addEventListener('resize', UI.aspectRatioAdjustment);
+        }
     }
 
-    static get shareName () {
-        return shareName;
+    /** Clear any previously applied aspect-ratio tweaks so they can be recalculated. */
+    static clearAspectRatioAdjustments () {
+        var library = gn('library');
+        var pages = gn('pages');
+        var topsection = gn('topsection');
+        var pagecc = gn('pagecc');
+        var scripts = gn('scripts');
+        var stageframe = gn('stageframe');
+        if (library) { library.style.transform = ''; library.style.height = ''; }
+        if (pages) { pages.style.transform = ''; pages.style.width = ''; }
+        if (topsection) { topsection.style.height = ''; }
+        if (pagecc) { pagecc.style.height = ''; pagecc.style.width = ''; }
+        if (scripts) { scripts.style.height = ''; }
+        var leftPanel = library?.parentNode as HTMLElement | null;
+        var rightPanel = pages?.parentNode as HTMLElement | null;
+        if (leftPanel) { leftPanel.style.height = ''; }
+        if (rightPanel) { rightPanel.style.height = ''; rightPanel.style.width = ''; rightPanel.style.top = ''; }
+        if (stageframe) {
+            stageframe.style.height = '';
+            stageframe.style.transform = '';
+            stageframe.style.transformOrigin = '';
+        }
     }
 
-    static requestFromServer (url: string, whenDone: (result: string) => void) {
-        PlatformBridge.waitForInterface(function() {
-            PlatformBridge.gettextresource(url, whenDone);
-        });
-    }
-
-    static getThumbnail (str: string, w: number | string, h: number | string, destw?: number, desth?: number) {
-        str = str.replace(/>\s*</g, '><');
-        var xmlDoc = new DOMParser().parseFromString(str, 'text/xml');
-        var extxml = document.importNode(xmlDoc.documentElement, true);
-        if (extxml.childNodes.length > 0 && extxml.childNodes[0].nodeName == '#comment') {
-            extxml.removeChild(extxml.childNodes[0]);
-        }
-        var widthNum = Math.min(Math.max(Number(w) || 0, 1), 4096);
-        var heightNum = Math.min(Math.max(Number(h) || 0, 1), 4096);
-
-        // Fall back to true viewBox if w/h are unprovided, collapsed (<= 40), or invalid
-        var vb = extxml.getAttribute('viewBox');
-        if (vb) {
-            var parts = vb.split(/[\s,]+/).filter(Boolean).map(Number);
-            if (parts.length >= 4 && parts[2] > 0 && parts[3] > 0) {
-                if (widthNum <= 40 || heightNum <= 40 || !w || !h) {
-                    widthNum = Math.min(Math.max(Math.round(parts[2]), 1), 4096);
-                    heightNum = Math.min(Math.max(Math.round(parts[3]), 1), 4096);
-                }
-            }
-        } else if (widthNum <= 40 || heightNum <= 40 || !w || !h) {
-            var attrW = Number(extxml.getAttribute('width'));
-            var attrH = Number(extxml.getAttribute('height'));
-            if (attrW > 0 && attrH > 0) {
-                widthNum = Math.min(Math.max(Math.round(attrW), 1), 4096);
-                heightNum = Math.min(Math.max(Math.round(attrH), 1), 4096);
-            }
-        }
-
-        var srccnv = document.createElement('canvas');
-        setCanvasSize(srccnv, widthNum, heightNum);
-        var ctx = srccnv.getContext('2d')!;
-
-        // Draw child elements (avoiding defs/mask elements which are not layers)
-        var children = extxml.children;
-        for (var i = 0; i < children.length; i++) {
-            var child = children[i];
-            if (child.nodeName === 'defs' || child.nodeName === 'mask') {
-                continue;
-            }
-            SVG2Canvas.drawLayer(child, ctx);
-        }
-
-        // Apply eraser mask if present, matching SVG2Canvas.drawInCanvas
-        var mask = extxml.querySelector('#paintEraserMask');
-        if (mask) {
-            ctx.save();
-            ctx.globalCompositeOperation = 'destination-out';
-            var paths = mask.querySelectorAll('path, circle');
-            for (var j = 0; j < paths.length; j++) {
-                var p = paths[j] as Element;
-                ctx.fillStyle = 'rgba(0, 0, 0, 1)';
-                ctx.strokeStyle = 'rgba(0, 0, 0, 1)';
-                ctx.lineCap = 'round';
-                ctx.lineJoin = 'round';
-                ctx.lineWidth = Number(p.getAttribute('stroke-width')) || 16;
-                SVG2Canvas.processXMLnode(p, ctx);
-            }
-            ctx.restore();
-        }
-
-        if (!destw || !desth) {
-            return srccnv.toDataURL('image/png');
-        }
-        var targetW = Math.min(Math.max(Number(destw) || 0, 1), 4096);
-        var targetH = Math.min(Math.max(Number(desth) || 0, 1), 4096);
-        var cnv = document.createElement('canvas');
-        setCanvasSize(cnv, targetW, targetH);
-        drawThumbnail(srccnv, cnv);
-        return cnv.toDataURL('image/png');
-    }
-
-    // Read asset contents via MediaLib, relative URL, or PlatformBridge media cache
-    static getAsset (md5: string, fcn: (data: string) => void) { // returns either a link or a base64 dataurl
-        if (MediaLib.keys[md5]) {
-            fcn(MediaLib.path + md5); return;
-        } // just url link assets do not have photos
-        if (md5.indexOf('/') > -1) {
-            IO.requestFromServer(md5, gotit); // get url contents
+    /** Shift the library and pages panels horizontally to balance gaps around the stage. */
+    static balanceHorizontal (docWidth: number) {
+        var isClassic = typeof document !== 'undefined' && document.documentElement?.dataset?.theme === 'classic';
+        if (!isClassic) {
             return;
         }
-        PlatformBridge.getmedia(md5, nextStep);
+        var library = gn('library')!;
+        var pages = gn('pages')!;
+        var stage = gn('stage')!;
+        var stageBox = stage.getBoundingClientRect();
+        var libraryBox = library.getBoundingClientRect();
+        var pagesBox = pages.getBoundingClientRect();
+        var leftGap = stageBox.left - (libraryBox.left + libraryBox.width);
+        var rightGap = pagesBox.left - (stageBox.left + stageBox.width);
+        var desiredGap = Math.min(130, Math.round(docWidth * 0.07));
 
-        function gotit (str: string) {
-            if (!str) {
-                fcn('');
-                return;
-            }
-            var base64 = IO.getImageDataURL(md5, utf8ToBase64(str));
-            if (str.indexOf('xlink:href') < 0 && str.indexOf('href=') < 0) {
-                fcn(md5); // does not have embedded images
-            } else {
-                IO.getImagesInSVG(str, function () {
-                    fcn(base64);
-                });
-            }
+        var libraryShift = Math.min(Math.max(0, Math.round(leftGap - desiredGap)), Math.round(docWidth * 0.16));
+        var pagesShift = Math.min(Math.max(0, Math.round(rightGap - desiredGap)), Math.round(docWidth * 0.10));
+
+        if (libraryShift > 0) {
+            library.style.transform = 'translateX(' + libraryShift + 'px)';
         }
-
-        function nextStep (dataurl: string) {
-            if (!dataurl) {
-                fcn('');
-                return;
-            }
-            if (IO.getExtension(md5) === 'png') {
-                fcn(IO.getImageDataURL(md5, dataurl));
-                return;
-            }
-            var base64 = IO.getImageDataURL(md5, dataurl);
-            var str = base64ToUtf8(dataurl);
-            if (str.indexOf('xlink:href') < 0 && str.indexOf('href=') < 0) {
-                fcn(base64);
-            } else {
-                IO.getImagesInSVG(str, function () {
-                    fcn(base64);
-                });
-            }
+        if (pagesShift > 0) {
+            pages.style.transform = 'translateX(-' + pagesShift + 'px)';
         }
     }
 
-    static getImagesInSVG (str: string, whenDone: () => void) {
-        if (str.indexOf('xlink:href') < 0 && str.indexOf('href=') < 0) {
-            whenDone();
-            return;
-        }
-        str = str.replace(/>\s*</g, '><');
-        loadInnerImages(str, whenDone);
+    /** Size the stage, panels, and scripts area vertically. */
+    static balanceVertical (docWidth: number, docHeight: number) {
+        var topsection = gn('topsection')!;
+        var pagecc = gn('pagecc')!;
+        var scripts = gn('scripts')!;
+        var stageframe = gn('stageframe')!;
+        var pages = gn('pages')!;
+        var library = gn('library')!;
+        var blockspalette = gn('blockspalette')!;
+        var leftPanel = library.parentNode as HTMLElement;
+        var rightPanel = pages.parentNode as HTMLElement;
 
-        function loadInnerImages (str: string, whenDone: () => void) {
-            try {
-                var xmlDoc: Document | null = new DOMParser().parseFromString(str, 'text/xml');
-                if (!xmlDoc || !xmlDoc.documentElement || xmlDoc.getElementsByTagName('parsererror').length > 0) {
-                    whenDone();
-                    return;
-                }
-                var extxml: HTMLElement | null = document.importNode(xmlDoc.documentElement, true);
-                if (extxml.childNodes.length > 0 && extxml.childNodes[0].nodeName == '#comment') {
-                    extxml.removeChild(extxml.childNodes[0]);
-                }
-                var images = IO.getImages(extxml, []);
-                var imageCount = images.length;
-                if (imageCount === 0) {
-                    extxml = null;
-                    xmlDoc = null;
-                    whenDone();
-                    return;
-                }
-                for (var i = 0; i < images.length; i++) {
-                    var dataurl = images[i].getAttribute('xlink:href') || images[i].getAttribute('href');
-                    if (dataurl && dataurl.startsWith('data:image/')) {
-                        var svgimg = document.createElement('img');
-                        svgimg.src = dataurl;
-                        if (!svgimg.complete) {
-                            svgimg.onload = function () {
-                                readToLad();
-                            };
-                            svgimg.onerror = function () {
-                                readToLad();
-                            };
-                        } else {
-                            readToLad();
-                        }
-                    } else {
-                        readToLad();
-                    }
-                }
+        var isClassic = typeof document !== 'undefined' && document.documentElement?.dataset?.theme === 'classic';
+        var minStageHeight = isClassic ? 434 : Math.round(450 * scaleMultiplier);
+        var desiredScriptsHeight = Math.max(240, Math.round(docHeight * 0.30));
+        var maxTopHeight = Math.max(minStageHeight,
+            docHeight - blockspalette.offsetHeight - desiredScriptsHeight);
 
-                function readToLad () {
-                    imageCount--;
-                    if (imageCount < 1) {
-                        extxml = null;
-                        xmlDoc = null;
-                        whenDone();
-                    }
-                }
-            } catch (err) {
-                console.error('loadInnerImages error:', err);
-                whenDone();
+        if (isClassic) {
+            var targetTopHeightClassic = Math.min(Math.max(minStageHeight, Math.round(docHeight * 0.57)), maxTopHeight);
+            if (topsection) { topsection.style.height = targetTopHeightClassic + 'px'; }
+            if (leftPanel) { leftPanel.style.height = targetTopHeightClassic + 'px'; }
+            var rightPanelTop = Math.round(12 * scaleMultiplier);
+            if (rightPanel) {
+                rightPanel.style.top = rightPanelTop + 'px';
+                rightPanel.style.height = Math.max(200, targetTopHeightClassic - rightPanelTop) + 'px';
             }
-        }
-    }
-
-    static getImages (p: HTMLElement, res: HTMLElement[]) {
-        for (var i = 0; i < p.childNodes.length; i++) {
-            var elem = p.childNodes[i];
-            if (elem.nodeName == 'metadata') {
-                continue;
+            if (stageframe) { stageframe.style.height = targetTopHeightClassic + 'px'; }
+            if (pagecc) {
+                var pagesVisibleHeight = Math.max(0, pages.offsetHeight - pagecc.offsetTop - Math.round(12 * scaleMultiplier));
+                pagecc.style.height = pagesVisibleHeight + 'px';
             }
-            if (elem.nodeName == 'defs') {
-                continue;
-            }
-            if (elem.nodeName == 'sodipodi:namedview') {
-                continue;
-            }
-            if (elem.nodeName == '#comment') {
-                continue;
-            }
-            if (elem.nodeName == 'image') {
-                res.push(elem as HTMLElement);
-            }
-            if (elem.nodeName == 'g') {
-                IO.getImages(elem as HTMLElement, res);
-            }
-        }
-        return res;
-    }
-    static getImageDataURL (md5: string, data: string) {
-        if (data.startsWith('data:')) {
-            return data;
-        }
-        var header = '';
-        switch (IO.getExtension(md5)) {
-        case 'svg': header = 'data:image/svg+xml;base64,';
-            break;
-        case 'png': header = 'data:image/png;base64,';
-            break;
-        default:
-            break;
-        }
-        return header + data;
-    }
-
-    static getObject (md5: string, fcn: (obj: string) => void) {
-        if (md5.indexOf('/') > -1) {
-            var gotit = function (str: string) {
-                fcn(str);
-            };
-            IO.requestFromServer(md5, gotit);
         } else {
-            IO.getObjectinDB(database, md5, fcn);
+            var availCenterW = docWidth - Math.round(552 * scaleMultiplier);
+            var maxHorizZoom = Math.max(1.0, availCenterW / (572 * scaleMultiplier));
+            var rawTopScale = docHeight > 880 ? Math.min(1.35, Math.max(1.0, (docHeight - 80) / (760 * scaleMultiplier))) : 1.0;
+            var maxVertScale = Math.max(1.0, maxTopHeight / minStageHeight);
+            var topScale = Math.min(rawTopScale, maxHorizZoom, maxVertScale);
+            var targetTopHeight = Math.round(minStageHeight * topScale);
+            var stageBottom = Math.round(434 * scaleMultiplier * topScale);
+            var sidePanelTop = Math.round(74 * scaleMultiplier);
+            var sidePanelHeight = Math.max(Math.round(360 * scaleMultiplier), stageBottom - sidePanelTop);
+
+            if (topsection) { topsection.style.height = targetTopHeight + 'px'; }
+            if (leftPanel) { leftPanel.style.height = targetTopHeight + 'px'; }
+            if (library) { library.style.height = sidePanelHeight + 'px'; }
+            if (rightPanel) {
+                rightPanel.style.top = sidePanelTop + 'px';
+                rightPanel.style.height = sidePanelHeight + 'px';
+            }
+            if (stageframe) {
+                stageframe.style.height = minStageHeight + 'px';
+                if (topScale > 1.005 && !ScratchJr.inFullscreen) {
+                    stageframe.style.transformOrigin = 'top center';
+                    stageframe.style.transform = 'scale(' + topScale.toFixed(3) + ')';
+                }
+            }
+            if (pagecc) {
+                pagecc.style.height = Math.max(0, sidePanelHeight - Math.round(20 * scaleMultiplier)) + 'px';
+            }
+            UI.needsScroll();
+        }
+        if (scripts) {
+            var scriptsHeight = Math.max(220, docHeight - scripts.offsetTop);
+            if (ScriptsPane.scroll) {
+                ScriptsPane.resizeScripts(scriptsHeight);
+                if (ScratchJr.stage && ScratchJr.stage.currentPage) {
+                    ScriptsPane.scroll!.update();
+                }
+            }
         }
     }
 
-    static getObjectinDB (db: string, md5: string, fcn: (obj: string) => void) {
-        var json: DbSelectIntent = { op: 'select', table: db, where: [{ col: 'id', op: '=', value: md5 }] };
-        PlatformBridge.query(json, fcn);
+    /** Tweak some elements depending on aspect ratio */
+    static aspectRatioAdjustment () {
+        applyResponsiveFrameScale();
+        var library = gn('library')!;
+        var pages = gn('pages')!;
+        var stage = gn('stage')!;
+        if (!library || !pages || !stage) {
+            return;
+        }
+
+        UI.clearAspectRatioAdjustments();
+
+        var docWidth = getDocumentWidth();
+        var docHeight = getDocumentHeight();
+        var isClassic = typeof document !== 'undefined' && document.documentElement?.dataset?.theme === 'classic';
+        if (!isClassic) {
+            UI.balanceVertical(docWidth, docHeight);
+            if (ScratchJr.stage && ScratchJr.stage.currentPage && ScratchJr.getSprite()) {
+                Palette.selectCategory(Palette.numcat);
+            }
+            return;
+        }
+        if (docWidth / docHeight <= 1.45) {
+            return;
+        }
+
+        // Make storyboard wider but keep clear from stage controls.
+        var newRightWidth = Math.round(docHeight * 0.225);
+        var rightPanel = pages.parentNode as HTMLElement;
+        if (rightPanel) { rightPanel.style.width = newRightWidth + 'px'; }
+        pages.style.width = newRightWidth + 'px';
+        var pagecc = gn('pagecc');
+        if (pagecc) { pagecc.style.width = newRightWidth + 'px'; }
+
+        UI.balanceHorizontal(docWidth);
+        UI.balanceVertical(docWidth, docHeight);
     }
 
-    static setMedia (data: string, type: string, fcn?: (result: string) => void) {
-        PlatformBridge.setmedia(utf8ToBase64(data), type, fcn);
+    static topSection () {
+        var div = newHTML('div', 'topsection', frame);
+        div.setAttribute('id', 'topsection');
+        if (ScratchJr.isEditable()) {
+            UI.addProjectInfo();
+        }
+        UI.leftPanel(div);
+        UI.stageArea(div);
+        UI.rightPanel(div);
     }
 
-    static query (type: string, obj: Omit<DbSelectIntent, 'op' | 'table'>, fcn: (result: string) => void) {
-        var json: DbSelectIntent = { op: 'select', table: type, items: obj.items, where: obj.where, order: obj.order };
-        PlatformBridge.query(json, fcn);
-    }
+    static leftPanel (div: HTMLElement) {
+        // sprite library
+        var sl = newHTML('div', 'leftpanel', div);
+        var flip = newHTML('div', 'flipme', sl);
+        flip.setAttribute('id', 'flip');
+        flip.onmousedown = function (evt: MouseEvent) {
+            ScratchAudio.sndFX('tap.wav');
+            ScratchJr.saveAndFlip(evt);
+        }; // move to project
 
-    static deleteobject (type: string, id: string, fcn?: (result: unknown) => void) {
-        PlatformBridge.stmt({ op: 'delete', table: type, id }, fcn);
-    }
-
-    ////////////////////////
-    // projects
-    ///////////////////////
-
-    static createProject (obj: ProjectRecord, fcn?: (result: unknown) => void) {
-        var row: Record<string, DbValue> = {
-            name: obj.name || 'Project',
-            version: obj.version || window.Settings?.scratchJrVersion || '1.0.0',
-            deleted: 'NO',
-            ctime: (new Date()).getTime().toString(),
-            mtime: (new Date()).getTime().toString(),
-            isgift: obj.isgift ? obj.isgift : '0',
+        var titleBadge = newHTML('div', 'editor-project-badge', sl);
+        titleBadge.setAttribute('id', 'editor-project-badge');
+        titleBadge.setAttribute('role', 'button');
+        titleBadge.setAttribute('tabindex', '0');
+        titleBadge.setAttribute('title', 'Project Info & Rename');
+        titleBadge.textContent = (Project.metadata && Project.metadata.name) ? String(Project.metadata.name) : 'Project';
+        titleBadge.onmousedown = function (evt: MouseEvent) {
+            if (ScratchJr.isEditable() && info && info.onmousedown) {
+                UI.showInfoBox(evt);
+            }
         };
-        if (obj.json) {
-            row.json = typeof obj.json === 'string' ? obj.json : JSON.stringify(obj.json);
+        titleBadge.onkeydown = function (evt: KeyboardEvent) {
+            if ((evt.key === 'Enter' || evt.key === ' ') && ScratchJr.isEditable() && info && info.onmousedown) {
+                evt.preventDefault();
+                UI.showInfoBox(evt);
+            }
+        };
+
+        UI.layoutLibrary(sl);
+    }
+
+    static updateProjectBadge (name?: string) {
+        var badge = gn('editor-project-badge');
+        if (!badge) {
+            return;
         }
-        if (obj.thumbnail) {
-            row.thumbnail = typeof obj.thumbnail === 'string' ? obj.thumbnail : JSON.stringify(obj.thumbnail);
-        }
-        PlatformBridge.stmt({ op: 'insert', table: database, row }, fcn);
+        var pName = (typeof name === 'string')
+            ? name
+            : ((Project.metadata && Project.metadata.name) ? String(Project.metadata.name) : 'Project');
+        badge.textContent = pName;
+        badge.title = pName;
     }
 
-    static saveProject (obj: ProjectRecord, fcn?: (result: unknown) => void) {
-        try {
-            var row: Record<string, DbValue> = {
-                version: obj.version || window.Settings?.scratchJrVersion || '1.0.0',
-                deleted: obj.deleted || 'NO',
-                name: obj.name || 'Project',
-                json: JSON.stringify(obj.json),
-                thumbnail: JSON.stringify(obj.thumbnail),
-                mtime: (new Date()).getTime().toString(),
-            };
-            PlatformBridge.stmt({ op: 'update', table: database, row, id: obj.id! }, fcn);
-        } catch (e) {
-            if (fcn) {
-                fcn(-1);
-            }
-        }
+    static middleSection () {
+        var bp = newHTML('div', 'blockspalette', frame);
+        bp.setAttribute('id', 'blockspalette');
+        Palette.setup(bp);
+        Undo.setup(bp);
     }
 
-    static setProjectIsGift (obj: ProjectRecord, fcn?: (result: unknown) => void) {
-        PlatformBridge.stmt({ op: 'update', table: database, row: { isgift: obj.isgift! }, id: obj.id! }, fcn);
+    static BottomSection () {
+        ScriptsPane.createScripts(frame);
     }
 
-    static getExtension (str: string) {
-        return str.substring(str.indexOf('.') + 1, str.length);
-    }
+    static addProjectInfo () {
+        info = newHTML('div', 'info', frame);
+        info!.setAttribute('id', 'projectinfo');
+        var infobox = newHTML('div', 'infobox fade', frame);
+        infobox.setAttribute('id', 'infobox');
+        okclicky = newHTML('div', 'paintdone', infobox);
+        newHTML('div', 'infoboxlogo', infobox);
+        var nameField = UI.addEditableName(infobox);
+        UI.addThemeSelector(infobox);
 
-    static getFilename (str: string) {
-        return str.substring(0, str.indexOf('.'));
-    }
+        if (window.Settings!.shareEnabled) {
+            // Project file actions
+            var fileButtons = newHTML('div', 'infoboxShareButtons', infobox);
 
-    static parseProjectData (data: Record<string, unknown>): Record<string, unknown> {
-        var res: Record<string, unknown> = {};
-        for (var key in data) {
-            res[key.toLowerCase()] = data[key];
-        }
-        return res;
-    }
+            var downloadButton = newHTML('div', 'infoboxShareButton', fileButtons);
+            downloadButton.id = 'infoboxShareButtonDownload';
+            downloadButton.textContent = 'Download';
+            downloadButton.style.float = 'left';
 
-    //////////////////
-    // Sharing
-    ////////////////////
+            var openButton = newHTML('div', 'infoboxShareButton', fileButtons);
+            openButton.id = 'infoboxShareButtonOpen';
+            openButton.textContent = 'Open';
+            openButton.style.float = 'right';
 
-    static zipProject (projectReference: string, finished: (contents: string) => void) {
-        IO.getObject(projectReference, function (projectFromDB: string) {
-            var projectMetadata: Record<string, string[]> = {
-                'thumbnails': [],
-                'characters': [],
-                'backgrounds': [],
-                'sounds': []
-            };
-            var jsonData = IO.parseProjectData(JSON.parse(projectFromDB)[0]);
+            var fileLoadingGif = newHTML('img', 'infoboxShareLoading', fileButtons) as HTMLImageElement;
+            fileLoadingGif.src = './assets/ui/loader.png';
 
-            if (typeof jsonData.json == 'string') {
-                jsonData.json = JSON.parse(jsonData.json);
-            }
-            if (typeof jsonData.thumbnail == 'string') {
-                jsonData.thumbnail = JSON.parse(jsonData.thumbnail);
-            }
-
-            var collectAsset = function (assetType: string, md5: string) {
-                if (md5 && (typeof md5 !== 'undefined')) {
-                    if (md5.indexOf('samples/') < 0) { // Exclude sample assets
-                        if (collectLibraryAssets) {
-                            if (projectMetadata[assetType].indexOf(md5) < 0 && MediaLib.sounds.indexOf(md5) < 0) {
-                                projectMetadata[assetType].push(md5);
-                            }
-                        } else {
-                            if (md5 && (typeof md5 !== 'undefined')
-                                && !MediaLib.keys[md5] && MediaLib.sounds.indexOf(md5) < 0) {
-                                if (projectMetadata[assetType].indexOf(md5) < 0) {
-                                    projectMetadata[assetType].push(md5);
-                                }
-                            }
-                        }
-                    }
-                }
-            };
-
-            const thumbnail = jsonData.thumbnail;
-            if (thumbnail && typeof thumbnail === 'object' && 'md5' in thumbnail) {
-                collectAsset('thumbnails', thumbnail.md5 as string);
-            }
-
-            var projectData = jsonData.json as Record<string, unknown>;
-
-            if (projectData && typeof projectData === 'object' && 'pages' in projectData && Array.isArray(projectData.pages)) {
-                var pages = projectData.pages;
-                for (var p = 0; p < pages.length; p++) {
-                    var pageReference = pages[p];
-                    var page = projectData[pageReference] as Record<string, unknown>;
-
-                    collectAsset('backgrounds', page.md5 as string);
-
-                    var sprites = page.sprites as string[];
-                    for (var s = 0; s < sprites.length; s++) {
-                        var spriteReference = sprites[s];
-                        var sprite = page[spriteReference] as Record<string, unknown>;
-
-                        if (sprite.type != 'sprite') {
-                            continue;
-                        }
-
-                        collectAsset('characters', sprite.md5 as string);
-
-                        var sounds = sprite.sounds as string[];
-                        for (var snd = 0; snd < sounds.length; snd++) {
-                            collectAsset('sounds', sounds[snd]);
-                        }
-                    }
-                }
-            }
-
-            zipFile = new JSZip();
-            zipFile!.folder('project');
-
-            var projectDataForZip = JSON.stringify(jsonData);
-            zipFile!.file('project/data.json', projectDataForZip, {});
-
-            var addMediaToZip = function (folder: string, md5: string): Promise<void> {
-                return new Promise(function (resolve) {
-                    var addToZip = function (b64data: string) {
-                        zipFile!.file('project/' + folder + '/' + md5, b64data, {
-                            base64: true,
-                            createFolders: true
-                        });
-                        resolve();
-                    };
-                    if (md5 in MediaLib.keys) {
-                        IO.requestFromServer(MediaLib.path + md5, function (raw) {
-                            addToZip(btoa(raw));
-                        });
-                    } else {
-                        PlatformBridge.getmedia(md5, addToZip);
-                    }
+            downloadButton.onmousedown = function (e: MouseEvent) {
+                UI.parentalGate(e, function (e: MouseEvent) {
+                    UI.infoDoDownload(e, nameField, fileLoadingGif);
                 });
             };
 
-            var pendingAssets: Promise<void>[] = [];
-
-            for (var j = 0; j < projectMetadata.thumbnails.length; j++) {
-                pendingAssets.push(addMediaToZip('thumbnails', projectMetadata.thumbnails[j]));
-            }
-
-            for (var k = 0; k < projectMetadata.characters.length; k++) {
-                pendingAssets.push(addMediaToZip('characters', projectMetadata.characters[k]));
-            }
-
-            for (var l = 0; l < projectMetadata.backgrounds.length; l++) {
-                pendingAssets.push(addMediaToZip('backgrounds', projectMetadata.backgrounds[l]));
-            }
-
-            for (var m = 0; m < projectMetadata.sounds.length; m++) {
-                pendingAssets.push(addMediaToZip('sounds', projectMetadata.sounds[m]));
-            }
-
-            var illegalRe = /[/?<>\\:*|":]/g;
-            var controlRe = /[\x00-\x1f\x80-\x9f]/g;  // eslint-disable-line no-control-regex
-            var reservedRe = /^\.+$/;
-            var windowsReservedRe = /^(con|prn|aux|nul|com[0-9]|lpt[0-9])(\..*)?$/i;
-            var windowsTrailingRe = /[. ]+$/;
-
-            const projectName = (typeof jsonData.name === 'string') ? jsonData.name : '';
-            zipFileName = projectName.replace(/\s*/g, '');
-            zipFileName = zipFileName
-                .replace(illegalRe, '_')
-                .replace(controlRe, '_')
-                .replace(reservedRe, '_')
-                .replace(windowsReservedRe, '_')
-                .replace(windowsTrailingRe, '_');
-            shareName = projectName;
-
-            Promise.all(pendingAssets).then(async function () {
-                const contents = await (zipFile as JSZip).generateAsync({
-                    type: 'base64',
-                    compression: 'STORE',
+            openButton.onmousedown = function (e: MouseEvent) {
+                UI.parentalGate(e, function () {
+                    UI.infoDoOpen(fileLoadingGif);
                 });
-                finished(contents);
-            });
-        });
+            };
+        }
+
+        info!.onmousedown = UI.showInfoBox;
+        okclicky!.onmousedown = function (evt) {
+            UI.hideInfoBox(evt, nameField);
+        };
     }
 
-    static uniqueProjectName (jsonData: ProjectRecord, callback: (jsonData: ProjectRecord) => void, useOne?: boolean) {
-        var nameAndNumber = function (name: string) {
-            var splitName = name.split(' ');
-            var lastPart = splitName.pop();
-            if (!isNaN(Number(lastPart))) {
-                return {
-                    'name': splitName.join(' '),
-                    'number': parseInt(lastPart as string, 10)
-                };
-            } else {
-                return {
-                    'name': name,
-                    'number': null
-                };
-            }
+    static parentalGate (evt: MouseEvent | null, callback: (e: MouseEvent) => void) {
+        ScratchAudio.sndFX('tap.wav');
+        var pgFrame = newHTML('div', 'parentalgate', gn('frame')!);
+
+        var pgCloseButton = newHTML('div', 'paintdone', pgFrame);
+        pgCloseButton.onmousedown = function () {
+            parentalGateClose(false);
         };
 
-        if (!jsonData.name || typeof jsonData.name !== 'string' || !jsonData.name.trim()) {
-            jsonData.name = 'Project';
+        var pgProblem = newHTML('div', 'parentalgateproblem', pgFrame);
+        var pgChoiceA = newHTML('div', 'parentalgatechoice', pgFrame);
+        var pgChoiceB = newHTML('div', 'parentalgatechoice', pgFrame);
+        var pgChoiceC = newHTML('div', 'parentalgatechoice', pgFrame);
+
+        var problems: Array<[string, string, string, string, number]> = [
+            // Problem, Choice A, Choice B, Choice C, Correct choice #
+            ['30 + 7', '37', '9', '28', 0],
+            ['22 + 3', '18', '25', '3', 1],
+            ['91 + 1', '32', '74', '92', 2],
+            ['30 + 4', '34', '59', '12', 0],
+            ['48 + 1', '9', '49', '20', 1],
+            ['32 + 6', '23', '99', '38', 2],
+            ['53 + 4', '57', '12', '90', 0],
+            ['26 + 3', '17', '29', '8', 1],
+            ['71 + 1', '58', '14', '72', 2],
+            ['11 + 8', '19', '23', '67', 0]
+        ];
+
+        var problemChoice = Math.floor(Math.random() * problems.length);
+        var theProblem = problems[problemChoice];
+
+        pgProblem.textContent = theProblem[0];
+        pgChoiceA.textContent = theProblem[1];
+        pgChoiceB.textContent = theProblem[2];
+        pgChoiceC.textContent = theProblem[3];
+
+        pgChoiceA.onmousedown = function () {
+            parentalGateClose(theProblem[4] == 0);
+        };
+        pgChoiceB.onmousedown = function () {
+            parentalGateClose(theProblem[4] == 1);
+        };
+        pgChoiceC.onmousedown = function () {
+            parentalGateClose(theProblem[4] == 2);
+        };
+
+
+        var pgExplain = newHTML('div', 'parentalgateexplain', pgFrame);
+        pgExplain.textContent = Localization.localize('PARENTAL_GATE_EXPLANATION');
+
+        function parentalGateClose (success: boolean) {
+            ScratchAudio.sndFX('exittap.wav');
+            gn('frame')!.removeChild(pgFrame);
+            if (success) {
+                callback(evt as MouseEvent);
+            }
         }
-
-        var giftProjectNameParts = nameAndNumber(jsonData.name);
-
-        var json: DbSelectIntent = {
-            op: 'select', table: PlatformBridge.database,
-            items: ['name'],
-            where: [{ col: 'deleted', op: '=', value: 'NO' }, { col: 'gallery', op: 'IS NULL' }],
-        };
-        IO.query(PlatformBridge.database, json, function (existingProjects: string) {
-            var newNumber: number | null = null;
-
-            var existingProjectList = JSON.parse(existingProjects);
-            for (var i = 0; i < existingProjectList.length; i++) {
-                var existingProjectName = IO.parseProjectData(existingProjectList[i]).name;
-                var existingProjectNameParts = nameAndNumber(existingProjectName as string);
-                if (giftProjectNameParts.name == existingProjectNameParts.name) {
-                    if (existingProjectNameParts.number != null) {
-                        newNumber = existingProjectNameParts.number + 1;
-                    } else {
-                        newNumber = 2;
-                    }
-                }
-            }
-
-            if (newNumber != null && (!giftProjectNameParts.number || newNumber > giftProjectNameParts.number)) {
-                jsonData.name = giftProjectNameParts.name + ' ' + newNumber;
-            } else if (useOne) {
-                jsonData.name = giftProjectNameParts.name + ' 1';
-            }
-            callback(jsonData);
-        });
     }
 
-    static async loadProjectFromSjr (b64data: string) {
-        // Enforce 50 MB compressed size limit (~67MB base64 string)
-        const MAX_COMPRESSED_BYTES = 50 * 1024 * 1024;
-        const b64len = (typeof b64data === 'string')
-            ? (b64data.length * 3) / 4
-            : ((b64data as unknown as { byteLength?: number; length?: number })?.byteLength
-                || (b64data as unknown as { byteLength?: number; length?: number })?.length
-                || 0);
-        if (b64len > MAX_COMPRESSED_BYTES) {
-            throw new Error('This project file is too big to open.');
-        }
+    /*
+    +    Save the project, including the new name, then package the project and send native-side for sharing
+    +
+    +    evt: reference to touch event triggering share
+    +    nameField: reference to the project rename field
+    +    shareLoadingGif: reference to HTML element to show during packaging/loading and hide for completion
+    +    shareType: which dialog to show - 0 for email; 1 for airdrop
+    + */
 
-        var receivedZip = await JSZip.loadAsync(b64data, { base64: true });
+    // Save the current project and download it as a .sjr file.
+    static infoDoDownload (evt: MouseEvent, nameField: HTMLInputElement, loadingGif: HTMLElement) {
+        ScratchAudio.sndFX('tap.wav');
+        loadingGif.style.visibility = 'visible';
+        nameField.blur();
 
-        var characterNames: Record<string, string> = {};
+        setTimeout(function () {
+            UI.handleTextFieldSave(true);
+            ScratchJr.onHold = true;
+            ScratchJr.stopStripsFromTop(evt);
 
-        type ZipEntryLike = { dir: boolean; _data?: { uncompressedSize?: number }; async (type: string): Promise<string> };
-        var dataEntry: ZipEntryLike | null = null;
-        var assetEntries: Array<{ relativePath: string; file: ZipEntryLike }> = [];
+            Project.prepareToSave(ScratchJr.currentProject!, function () {
+                Alert.close();
+                IO.zipProject(ScratchJr.currentProject!, function (contents: string) {
+                    ScratchJr.onHold = false;
+                    loadingGif.style.visibility = 'hidden';
 
-        var entryCount = 0;
-        var totalUncompressedBytes = 0;
-        const MAX_ZIP_ENTRIES = 2000;
-        const MAX_UNCOMPRESSED_BYTES = 200 * 1024 * 1024;
-        const SAFE_BASENAME_RE = /^[A-Za-z0-9._-]+$/;
-
-        receivedZip.forEach(function (relativePath, file) {
-            entryCount++;
-            if (entryCount > MAX_ZIP_ENTRIES) {
-                throw new Error('This project file is too big to open (too many files).');
-            }
-
-            var f = file as unknown as ZipEntryLike;
-            var uncompressed = (f._data && typeof f._data.uncompressedSize === 'number') ? f._data.uncompressedSize : 0;
-            totalUncompressedBytes += uncompressed;
-            if (totalUncompressedBytes > MAX_UNCOMPRESSED_BYTES) {
-                throw new Error('This project file is too big to open.');
-            }
-
-            var normalized = relativePath.replace(/\\/g, '/');
-            if (normalized.startsWith('/') || normalized.split('/').includes('..')) {
-                throw new Error('Project archive contains invalid file names.');
-            }
-
-            if (file.dir) return;
-
-            var fullName = normalized.split('/').pop() || '';
-            if (!fullName || !SAFE_BASENAME_RE.test(fullName) || fullName === '.' || fullName === '..') {
-                throw new Error('Project archive contains invalid file names.');
-            }
-
-            if (fullName.toLowerCase() === 'data.json') {
-                dataEntry = f;
-            } else {
-                assetEntries.push({ relativePath: normalized, file: f });
-            }
-        });
-
-        if (!dataEntry) {
-            throw new Error('No data.json found in project archive.');
-        }
-
-        var rawText = await (dataEntry as ZipEntryLike).async('text');
-        var jsonData: {
-            name?: string;
-            version?: string;
-            json?: Record<string, unknown> & { pages?: string[] };
-            thumbnail?: unknown;
-            isgift?: string;
-        };
-        try {
-            jsonData = JSON.parse(rawText);
-        } catch (_) {
-            throw new Error('Project archive data.json is not valid JSON.');
-        }
-
-        if (typeof jsonData.json === 'string') {
-            try {
-                jsonData.json = JSON.parse(jsonData.json);
-            } catch (_) {}
-        }
-        if (typeof jsonData.thumbnail === 'string') {
-            try {
-                jsonData.thumbnail = JSON.parse(jsonData.thumbnail);
-            } catch (_) {}
-        }
-
-        // Project version compatibility check:
-        // Accept legacy and modern versions (e.g. iOSv01, androidv01, 1.x, 2.x, desktop-vX.Y.Z)
-        var projectVersionStr = String(jsonData.version || '');
-        var numericMajor = parseInt(projectVersionStr.replace(/^([a-zA-Z_-]+v?)?/, ''), 10) || 0;
-        if (numericMajor > 99) {
-            throw new Error('Project created in an unsupported future version of ScratchJr.');
-        }
-
-        if (!jsonData.name || typeof jsonData.name !== 'string' || !jsonData.name.trim()) {
-            jsonData.name = 'Project';
-        }
-
-        var projectData = jsonData.json;
-        if (projectData && projectData.pages && Array.isArray(projectData.pages)) {
-            for (var p = 0; p < projectData.pages.length; p++) {
-                var pageReference = projectData.pages[p];
-                var page = projectData[pageReference] as { sprites?: string[] } & Record<string, { type?: string; md5?: string; name?: string }>;
-                if (page && page.sprites && Array.isArray(page.sprites)) {
-                    for (var s = 0; s < page.sprites.length; s++) {
-                        var spriteReference = page.sprites[s];
-                        var sprite = page[spriteReference];
-                        if (sprite && sprite.type == 'sprite' && sprite.md5) {
-                            characterNames[sprite.md5] = (
-                                ((unescape(sprite.name || '')).replace(/[0-9]/g, '')).replace(/\s*/g, '')
-                            );
-                        }
-                    }
-                }
-            }
-        }
-
-        var assetPromises: Promise<void>[] = [];
-
-        for (var e = 0; e < assetEntries.length; e++) {
-            (function (entry) {
-                var relativePath = entry.relativePath;
-                var file = entry.file;
-                var parts = relativePath.split('/');
-                var fullName = parts[parts.length - 1];
-                var lastDot = fullName.lastIndexOf('.');
-                var name = lastDot > -1 ? fullName.substring(0, lastDot) : fullName;
-                var ext = lastDot > -1 ? fullName.substring(lastDot + 1).toLowerCase() : '';
-
-                if (!name || !ext) {
-                    return;
-                }
-
-                if (fullName in MediaLib.keys) {
-                    return;
-                }
-
-                var knownFolders = ['thumbnails', 'characters', 'backgrounds', 'sounds'];
-                var subFolder = '';
-                for (var k = 0; k < parts.length - 1; k++) {
-                    var seg = parts[k].toLowerCase();
-                    if (knownFolders.indexOf(seg) > -1) {
-                        subFolder = seg;
-                        break;
-                    }
-                }
-                if (!subFolder) {
-                    if (ext === 'wav' || ext === 'mp3' || ext === 'ogg' || ext === 'webm') {
-                        subFolder = 'sounds';
-                    } else if (ext === 'svg' || ext === 'png' || ext === 'jpg' || ext === 'jpeg') {
-                        subFolder = 'characters';
-                    }
-                }
-
-                assetPromises.push((async function () {
                     try {
-                        var data = await file.async('binarystring');
-                        var b2data = btoa(data);
-
-                        if (subFolder == 'thumbnails' || subFolder == 'sounds') {
-                            await new Promise<void>(function (resolve) {
-                                PlatformBridge.setmedianame(b2data, name, ext, function () {
-                                    resolve();
-                                });
-                            });
-                        } else if (subFolder == 'characters') {
-                            await new Promise<void>(function (resolve) {
-                                PlatformBridge.setmedianame(b2data, name, ext, function () {
-                                    if (ext === 'svg') {
-                                        var svgParser = new DOMParser().parseFromString(data, 'text/xml');
-                                        var svgEl = svgParser.getElementsByTagName('svg')[0];
-                                        var rawWidth = (svgEl && svgEl.width && svgEl.width.baseVal) ? svgEl.width.baseVal.value : 480;
-                                        var rawHeight = (svgEl && svgEl.height && svgEl.height.baseVal) ? svgEl.height.baseVal.value : 360;
-                                        var width = Math.min(Math.max(Number(rawWidth) || 0, 1), 4096);
-                                        var height = Math.min(Math.max(Number(rawHeight) || 0, 1), 4096);
-                                        var scale = '0.5';
-
-                                        IO.getImagesInSVG(data, gotSVGImages);
-
-                                        function gotSVGImages () {
-                                            var thumbnailDataURL = '';
-                                            try {
-                                                thumbnailDataURL = IO.getThumbnail(data, width, height, 120, 90) || '';
-                                            } catch (_) {}
-                                            var thumbnailPngBase64 = (thumbnailDataURL && thumbnailDataURL.indexOf(',') > -1)
-                                                ? thumbnailDataURL.split(',')[1]
-                                                : 'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg==';
-                                            var charName = characterNames[fullName] || name;
-
-                                            PlatformBridge.setmedia(thumbnailPngBase64, 'png', function (thumbnailMD5) {
-                                                var json: DbSelectIntent = {
-                                                    op: 'select', table: 'usershapes',
-                                                    items: ['*'],
-                                                    where: [
-                                                        { col: 'ext', op: '=', value: 'svg' },
-                                                        { col: 'md5', op: '=', value: fullName },
-                                                        { col: 'altmd5', op: '=', value: thumbnailMD5 },
-                                                        { col: 'name', op: '=', value: charName },
-                                                        { col: 'scale', op: '=', value: scale },
-                                                        { col: 'width', op: '=', value: width.toString() },
-                                                        { col: 'height', op: '=', value: height.toString() },
-                                                    ],
-                                                    order: { col: 'ctime', dir: 'desc' },
-                                                };
-                                                IO.query('usershapes', json, function (results) {
-                                                    try {
-                                                        var rows = JSON.parse(results);
-                                                        if (rows.length == 0) {
-                                                            PlatformBridge.stmt({
-                                                                op: 'insert', table: 'usershapes',
-                                                                row: {
-                                                                    scale, md5: fullName, altmd5: thumbnailMD5,
-                                                                    version: PROJECT_FORMAT_VERSION, width: width.toString(),
-                                                                    height: height.toString(), ext: 'svg', name: charName,
-                                                                },
-                                                            }, function () {
-                                                                resolve();
-                                                            });
-                                                        } else {
-                                                            resolve();
-                                                        }
-                                                    } catch (_) {
-                                                        resolve();
-                                                    }
-                                                });
-                                            });
-                                        }
-                                    } else {
-                                        var charName = characterNames[fullName] || name;
-                                        var json: DbSelectIntent = {
-                                            op: 'select', table: 'usershapes',
-                                            items: ['*'],
-                                            where: [
-                                                { col: 'ext', op: '=', value: ext },
-                                                { col: 'md5', op: '=', value: fullName },
-                                            ],
-                                            order: { col: 'ctime', dir: 'desc' },
-                                        };
-                                        IO.query('usershapes', json, function (results) {
-                                            try {
-                                                var rows = JSON.parse(results);
-                                                if (rows.length == 0) {
-                                                    PlatformBridge.stmt({
-                                                        op: 'insert', table: 'usershapes',
-                                                        row: {
-                                                            scale: '0.5', md5: fullName, altmd5: fullName,
-                                                            version: PROJECT_FORMAT_VERSION, width: '480',
-                                                            height: '360', ext: ext, name: charName,
-                                                        },
-                                                    }, function () {
-                                                        resolve();
-                                                    });
-                                                } else {
-                                                    resolve();
-                                                }
-                                            } catch (_) {
-                                                resolve();
-                                            }
-                                        });
-                                    }
-                                });
-                            });
-                        } else if (subFolder == 'backgrounds') {
-                            await new Promise<void>(function (resolve) {
-                                PlatformBridge.setmedianame(b2data, name, ext, function () {
-                                    if (ext === 'svg') {
-                                        IO.getImagesInSVG(data, gotSVGImages);
-
-                                        function gotSVGImages () {
-                                            var thumbnailDataURL = '';
-                                            try {
-                                                thumbnailDataURL = IO.getThumbnail(data, 480, 360, 120, 90) || '';
-                                            } catch (_) {}
-                                            var thumbnailPngBase64 = (thumbnailDataURL && thumbnailDataURL.indexOf(',') > -1)
-                                                ? thumbnailDataURL.split(',')[1]
-                                                : 'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg==';
-                                            PlatformBridge.setmedia(thumbnailPngBase64, 'png', function (thumbnailMD5) {
-                                                var json: DbSelectIntent = {
-                                                    op: 'select', table: 'userbkgs',
-                                                    items: ['*'],
-                                                    where: [
-                                                        { col: 'ext', op: '=', value: 'svg' },
-                                                        { col: 'md5', op: '=', value: fullName },
-                                                        { col: 'altmd5', op: '=', value: thumbnailMD5 },
-                                                    ],
-                                                    order: { col: 'ctime', dir: 'desc' },
-                                                };
-                                                IO.query('userbkgs', json, function (results) {
-                                                    try {
-                                                        var rows = JSON.parse(results);
-                                                        if (rows.length == 0) {
-                                                            PlatformBridge.stmt({
-                                                                op: 'insert', table: 'userbkgs',
-                                                                row: {
-                                                                    md5: fullName, altmd5: thumbnailMD5, version: PROJECT_FORMAT_VERSION,
-                                                                    width: '480', height: '360', ext: 'svg',
-                                                                },
-                                                            }, function () {
-                                                                resolve();
-                                                            });
-                                                        } else {
-                                                            resolve();
-                                                        }
-                                                    } catch (_) {
-                                                        resolve();
-                                                    }
-                                                });
-                                            });
-                                        }
-                                    } else {
-                                        var json: DbSelectIntent = {
-                                            op: 'select', table: 'userbkgs',
-                                            items: ['*'],
-                                            where: [
-                                                { col: 'ext', op: '=', value: ext },
-                                                { col: 'md5', op: '=', value: fullName },
-                                            ],
-                                            order: { col: 'ctime', dir: 'desc' },
-                                        };
-                                        IO.query('userbkgs', json, function (results) {
-                                            try {
-                                                var rows = JSON.parse(results);
-                                                if (rows.length == 0) {
-                                                    PlatformBridge.stmt({
-                                                        op: 'insert', table: 'userbkgs',
-                                                        row: {
-                                                            md5: fullName, altmd5: fullName, version: PROJECT_FORMAT_VERSION,
-                                                            width: '480', height: '360', ext: ext,
-                                                        },
-                                                    }, function () {
-                                                        resolve();
-                                                    });
-                                                } else {
-                                                    resolve();
-                                                }
-                                            } catch (_) {
-                                                resolve();
-                                            }
-                                        });
-                                    }
-                                });
-                            });
-                        } else {
-                            var safeAssetExts = ['svg', 'png', 'jpg', 'jpeg', 'gif', 'wav', 'mp3', 'ogg', 'webm'];
-                            if (safeAssetExts.indexOf(ext) > -1) {
-                                await new Promise<void>(function (resolve) {
-                                    PlatformBridge.setmedianame(b2data, name, ext, function () {
-                                        resolve();
-                                    });
-                                });
-                            }
+                        var binary = atob(contents);
+                        var bytes = new Uint8Array(binary.length);
+                        for (var i = 0; i < binary.length; i++) {
+                            bytes[i] = binary.charCodeAt(i);
                         }
+                        var blob = new Blob([bytes], { type: 'application/zip' });
+                        var url = URL.createObjectURL(blob);
+                        var link = document.createElement('a');
+                        link.href = url;
+                        link.download = (IO.zipFileName || 'Project') + '.sjr';
+                        document.body.appendChild(link);
+                        link.click();
+                        document.body.removeChild(link);
+                        window.setTimeout(function () {
+                            URL.revokeObjectURL(url);
+                        }, 1000);
                     } catch (err) {
-                        console.warn('Skipping corrupted asset entry ' + fullName + ':', err);
+                        console.error('Could not download project:', err);
+                        Alert.open(gn('frame')!, gn('frame')!, 'Could not download this project.', '#ff0000');
                     }
-                })());
-            })(assetEntries[e]);
+                });
+            });
+        }, 500);
+
+        PlatformBridge.analyticsEvent('editor', 'project_file', 'download');
+    }
+
+    // Open a .sjr file selected by the user and import it into the project list.
+    static infoDoOpen (loadingGif: HTMLElement) {
+        ScratchAudio.sndFX('tap.wav');
+        var fileInput = document.createElement('input');
+        fileInput.type = 'file';
+        fileInput.accept = '.sjr,application/zip';
+        fileInput.style.display = 'none';
+        document.body.appendChild(fileInput);
+
+        fileInput.onchange = function () {
+            var file = fileInput.files && fileInput.files[0];
+            if (!file) {
+                document.body.removeChild(fileInput);
+                return;
+            }
+
+            loadingGif.style.visibility = 'visible';
+            var reader = new FileReader();
+            reader.onload = function () {
+                var result = String(reader.result || '');
+                var comma = result.indexOf(',');
+                var base64 = comma >= 0 ? result.substring(comma + 1) : '';
+                document.body.removeChild(fileInput);
+
+                if (!base64) {
+                    loadingGif.style.visibility = 'hidden';
+                    Alert.open(gn('frame')!, gn('frame')!, 'Could not read that project file.', '#ff0000');
+                    return;
+                }
+
+                PlatformBridge.loadProjectFromSjr(base64).then(function () {
+                    loadingGif.style.visibility = 'hidden';
+                }).catch(function () {
+                    loadingGif.style.visibility = 'hidden';
+                });
+            };
+            reader.onerror = function () {
+                loadingGif.style.visibility = 'hidden';
+                document.body.removeChild(fileInput);
+                Alert.open(gn('frame')!, gn('frame')!, 'Could not read that project file.', '#ff0000');
+            };
+            reader.readAsDataURL(file);
+        };
+
+        fileInput.click();
+        PlatformBridge.analyticsEvent('editor', 'project_file', 'open');
+    }
+
+    static addEditableName (p: HTMLElement) {
+        var pname = newHTML('form', 'projectname', p) as HTMLFormElement;
+        pname.name = 'projectname';
+        pname.id = 'title';
+        pname.onsubmit = function (evt: SubmitEvent) {
+            submitChange(evt);
+        };
+        var ti = newHTML('input', 'pnamefield', pname) as HTMLInputElement & { oldvalue: string };
+        projectNameTextInput = ti;
+        ti.name = 'myproject';
+        ti.maxLength = 30;
+        ti.onkeypress = null;
+        ti.autocomplete = 'off';
+        ti.onblur = function () {
+            if (ScratchJr.isEditable()) {
+                UI.handleTextFieldSave(true);
+            }
+        };
+        ti.oninput = function () {
+            if (Project.metadata && ti.value) {
+                Project.metadata.name = ti.value.substring(0, ti.maxLength);
+                ScratchJr.changed = true;
+            }
+        };
+        ti.onfocus = function (e: FocusEvent) {
+            e.preventDefault();
+            ti.oldvalue = ti.value;
+        };
+        ti.onkeypress = function (evt: KeyboardEvent) {
+            handleNamePress(evt);
+        };
+        function handleNamePress (e: KeyboardEvent) {
+            var key = e.keyCode || e.which;
+            if (key == 13) {
+                submitChange(e);
+            }
+        }
+        function submitChange (e: Event) {
+            e.preventDefault();
+            var input = e.target as HTMLElement;
+            if (input && typeof (input as HTMLInputElement).blur === 'function') {
+                (input as HTMLInputElement).blur();
+            }
+            UI.hideInfoBox(e);
+        }
+        return ti;
+    }
+
+    static handleTextFieldSave (dontHide?: boolean) {
+        // Handle story-starter mode project
+        if (ScratchJr.isEditable() && ScratchJr.editmode == 'storyStarter' && !Project.error) {
+            PlatformBridge.analyticsEvent('samples', 'story_starter_edited', Project.metadata!.name as string);
+            // Get the new project name
+            var sampleName = Localization.localize('SAMPLE_' + Project.metadata!.name);
+            IO.uniqueProjectName({
+                name: sampleName
+            }, function (jsonData) {
+                var newName = jsonData.name;
+                Project.metadata!.name = newName;
+                // Create the new project
+                IO.createProject({
+                    name: newName,
+                    version: ScratchJr.version,
+                    mtime: (new Date()).getTime().toString()
+                }, function (md5: unknown) {
+                    Project.metadata!.id = md5;
+                    ScratchJr.currentProject = md5 as string;
+                    ScratchJr.editmode = 'edit';
+                    Project.metadata!.gallery = '';
+                    UI.finishTextFieldSave(dontHide);
+                });
+            });
+        } else {
+            UI.finishTextFieldSave(dontHide);
+        }
+    }
+
+    static finishTextFieldSave (dontHide?: boolean) {
+        var ti = projectNameTextInput!;
+        var pname = (ti.value.length == 0) ? ti.oldvalue : ti.value.substring(0, ti.maxLength);
+        if (Project.metadata!.name != pname) {
+            ScratchJr.storyStart('UI.handleTextFieldSave');
+        }
+        Project.metadata!.name = pname;
+        UI.updateProjectBadge(pname);
+        ScratchJr.changed = true;
+        PlatformBridge.setfield(PlatformBridge.database, Project.metadata!.id as string, 'name', pname);
+        if (!dontHide) {
+            ScratchAudio.sndFX('exittap.wav');
+            gn('infobox')!.className = 'infobox fade';
+        }
+    }
+
+    static showInfoBox (e: Event) {
+        infoBoxOpen = true;
+        e.preventDefault();
+        e.stopPropagation();
+        if (Paint.saving) {
+            return;
+        }
+        if (ScratchJr.onHold) {
+            return;
         }
 
-        await Promise.all(assetPromises);
+        // Prevent button from thrashing
+        projectNameTextInput!.onblur = function () {
+            if (ScratchJr.isEditable()) {
+                namedForms.projectname.myproject.focus();
+            }
+        };
+        info!.onmousedown = null;
 
-        // All assets extracted and persisted safely — now create the project row
-        await new Promise<void>(function (resolve) {
-            IO.uniqueProjectName(jsonData as unknown as Parameters<typeof IO.uniqueProjectName>[0], function (jd) {
-                var jdr = jd as { thumbnail?: unknown };
-                if (!jdr.thumbnail) {
-                    jdr.thumbnail = JSON.stringify({ pagecount: 1, md5: '' });
+        ScratchJr.onBackButtonCallback.push(function () {
+            var e2 = document.createEvent('TouchEvent');
+            (e2 as TouchEvent & { initTouchEvent: () => void }).initTouchEvent();
+            e2.preventDefault();
+            e2.stopPropagation();
+            UI.hideInfoBox(e2);
+        });
+
+        ScratchAudio.sndFX('entertap.wav');
+        ScratchJr.stopStrips();
+        if (!Project.metadata!.ctime) {
+            Project.metadata!.mtime = (new Date()).getTime();
+            Project.metadata!.ctime = UI.formatTime((new Date()).getTime());
+        }
+
+        if (ScratchJr.isEditable()) {
+            namedForms.projectname.myproject.value = Project.metadata!.name;
+            UI.updateProjectBadge(Project.metadata!.name as string);
+        } else {
+            gn('pname')!.textContent = String(Project.metadata!.name);
+            UI.updateProjectBadge(Project.metadata!.name as string);
+        }
+        gn('infobox')!.className = 'infobox fade in';
+        if (ScratchJr.isEditable()) {
+            setTimeout(function () {
+                //(document.forms["projectname"]["myproject"]).focus();
+            }, 500);
+        }
+    }
+
+    static formatTime (unixtime: number) {
+        var date = new Date(unixtime);
+        var year = date.getFullYear();
+        var month = date.getMonth() + 1;
+        var day = date.getDate();
+        var hour = date.getHours();
+        var min = date.getMinutes();
+        var sec = date.getSeconds();
+        return year + '-' + month + '-' + day + ' ' + hour + ':' + min + ':' + sec;
+    }
+
+    static hideInfoBox (e: Event, _dontHide?: unknown) { // unused flag; legacy callers pass the nameField element
+        e.preventDefault();
+        e.stopPropagation();
+        ScratchJr.onBackButtonCallback.pop();
+
+        // Prevent button thrashing
+        setTimeout(function () {
+            info!.onmousedown = UI.showInfoBox;
+        }, 500);
+
+        if (ScratchJr.isEditable()) {
+            namedForms.projectname.myproject.blur();
+            UI.handleTextFieldSave();
+        } else {
+            ScratchAudio.sndFX('exittap.wav');
+            gn('infobox')!.className = 'infobox fade';
+        }
+        infoBoxOpen = false;
+    }
+
+    //////////////////////////////////////
+    //   Library
+    /////////////////////////////////////
+
+    static layoutLibrary (sl: HTMLElement) {
+        var sprites = newHTML('div', 'thumbpanel', sl);
+        sprites.setAttribute('id', 'library');
+        //scrolling area
+        var p = newHTML('div', 'spritethumbs', sprites);
+        p.onscroll = function () {
+            UI.updateSpriteScroll();
+        };
+        var div = newHTML('div', 'spritecc', p);
+        div.setAttribute('id', 'spritecc');
+        div.onmousedown = UI.spriteThumbsActions;
+        div.onpointerdown = function (evt: PointerEvent) {
+            if (evt.isPrimary && (evt.pointerType === 'touch' || evt.pointerType === 'pen')) {
+                UI.spriteThumbsActions(evt);
+            }
+        };
+
+        // scrollbar
+        var sb = newHTML('div', 'scrollbar', sprites);
+        sb.setAttribute('id', 'scrollbar');
+        var sbthumb = newHTML('div', 'sbthumb', sb);
+        sbthumb.setAttribute('id', 'sbthumb');
+
+        // new sprite
+        if (ScratchJr.isEditable()) {
+            var ns = newHTML('div', 'addsprite', sprites);
+            ns.setAttribute('role', 'button');
+            ns.setAttribute('tabindex', '0');
+            ns.setAttribute('aria-label', 'Add Character');
+            ns.onmousedown = UI.addSprite;
+            ns.onkeydown = function (evt: KeyboardEvent) {
+                if (evt.key === 'Enter' || evt.key === ' ') {
+                    evt.preventDefault();
+                    UI.addSprite(evt as unknown as MouseEvent);
                 }
-                IO.createProject(jd as unknown as ProjectRecord, function () { resolve(); });
+            };
+        }
+    }
+
+    static mascotData (page?: Page) {
+        var sprAttr: Record<string, unknown> = {
+            flip: false,
+            angle: 0,
+            shown: true,
+            type: 'sprite',
+            scale: 0.5,
+            defaultScale: 0.5,
+            speed: 2,
+            dirx: 1,
+            diry: 1,
+            sounds: ['pop.mp3'],
+            homex: 240,
+            homey: 180,
+            xcoor: 240,
+            ycoor: 180,
+            homeshown: true,
+            homeflip: false,
+            homescale: 0.5,
+            scripts: []
+        };
+        sprAttr.page = page;
+        sprAttr.md5 = ScratchJr.defaultSprite;
+        var catkey = (MediaLib.keys as Record<string, { name: string }>)[sprAttr.md5 as string].name;
+        sprAttr.id = getIdFor(catkey);
+        sprAttr.name = catkey;
+        return sprAttr;
+    }
+
+    //////////////////////////////////////
+    // Scrolling
+    //////////////////////////////////////
+
+    static needsScroll () {
+        var sc = gn('spritecc')!;
+        var p = sc.parentNode as HTMLElement;
+        if (((sc.scrollHeight / p.offsetHeight) == 1) || (gn('spritecc')!.childElementCount == 0)) {
+            gn('scrollbar')!.setAttribute('class', 'scrollbar off');
+        } else {
+            gn('scrollbar')!.setAttribute('class', 'scrollbar on');
+            UI.updateSpriteScroll();
+        }
+    }
+
+    static updateSpriteScroll () {
+        var sc = gn('spritecc')!;
+        var p = sc.parentNode as HTMLElement;
+        var dy = -p.scrollTop;
+        var top = -dy / (sc.scrollHeight / p.offsetHeight);
+        var size = (p.offsetHeight / sc.scrollHeight) * p.offsetHeight;
+        var thumb = gn('sbthumb')!;
+        thumb.style.height = size + 'px';
+        thumb.style.top = top + 'px';
+    }
+
+    static spriteInView (spr: Sprite) {
+        var sc = gn('spritecc')!;
+        var p = sc.parentNode as HTMLElement;
+        var achild = spr.thumbnail;
+        if (!achild) {
+            return;
+        }
+        var h = p.offsetHeight;
+        var scroll = -p.scrollTop;
+        var dy = -p.scrollTop;
+        if ((achild.offsetTop + achild.offsetHeight + scroll) > h) {
+            dy = h - (achild.offsetTop + achild.offsetHeight);
+        }
+        if (achild.offsetTop <= scroll) {
+            dy = achild.offsetTop + scroll;
+        }
+        if (dy > 0) {
+            dy = 0;
+        }
+        p.scrollTop = -dy;
+        UI.needsScroll();
+    }
+
+    static resetSpriteLibrary () {
+        if (!ScratchJr.getSprite()) {
+            return;
+        }
+        UI.spriteInView(ScratchJr.getSprite() as Sprite);
+    }
+
+    ///////////////////////////////////
+    // Sprite Thumbs Events
+    //////////////////////////////////
+
+    static spriteThumbsActions (e: MouseEvent & { touches?: TouchList }) {
+        if (('isPrimary' in e && !(e as PointerEvent).isPrimary) || (e.touches && e.touches.length > 1)) {
+            return;
+        }
+        if (ScratchJr.onHold) {
+            return;
+        }
+        var pt = Events.getTargetPoint(e);
+        var t = e.target as HTMLElement;
+        //	if ((t.nodeName == "INPUT") || (t.nodeName == "FORM")) return;
+        e.preventDefault();
+        e.stopPropagation();
+        ScratchJr.blur();
+        t.focus();
+        if (t.className == 'brush') {
+            UI.putInPaintEditor(e); return;
+        }
+        var tb = Thumbs.getType(t, 'spritethumb');
+        if (!tb) {
+            if (ScratchJr.shaking) {
+                ScratchJr.clearSelection();
+            }
+            return;
+        }
+        var x = localx(t, pt.x);
+        if (tb && (x < 70) && ScratchJr.isEditable()) {
+            Thumbs.startDragThumb(e, tb);
+        } else {
+            UI.startSpriteScroll(e, tb);
+        }
+    }
+
+    static startSpriteScroll (e: MouseEvent, tb: HTMLElement) {
+        if (ScratchJr.shaking) {
+            ScratchJr.clearSelection();
+        }
+        if (!tb) {
+            return;
+        }
+        if (gn('scrollbar')!.className == 'scrollbar off') {
+            Events.startDrag(e, tb, UI.ignoreEvent, UI.ignoreEvent, UI.ignoreEvent, UI.spriteClicked, ScratchJr.isEditable() ? Thumbs.startCharShaking : undefined);
+        } else {
+            Events.startDrag(e, tb, UI.prepareToScroll, UI.stopScroll, UI.spriteScolling, UI.spriteClicked, ScratchJr.isEditable() ? Thumbs.startCharShaking : undefined);
+        }
+    }
+
+    static ignoreEvent (e: MouseEvent | TouchEvent) {
+        e.preventDefault();
+        e.stopPropagation();
+    }
+
+    static prepareToScroll (e: MouseEvent) {
+        e.preventDefault();
+        e.stopPropagation();
+        UI.spriteScolling(e, Events.dragthumbnail);
+    }
+
+    static stopScroll (e: MouseEvent | TouchEvent) {
+        e.preventDefault();
+        e.stopPropagation();
+        UI.spriteScolling(e, Events.dragthumbnail);
+    }
+
+    static spriteScolling (e: MouseEvent | TouchEvent, _c?: HTMLElement) {
+        var pt = Events.getTargetPoint(e);
+        var deltay = Events.dragmousey - pt.y;
+        Events.dragmousey = pt.y;
+        var sc = gn('spritecc')!;
+        var p = sc.parentNode as HTMLElement;
+        var dy = -p.scrollTop;
+        dy -= deltay;
+        if (dy > 0) {
+            dy = 0;
+        }
+        if ((dy + sc.offsetHeight) < p.offsetHeight) {
+            dy = p.offsetHeight - sc.offsetHeight;
+        }
+        p.scrollTop = -dy;
+        UI.updateSpriteScroll();
+    }
+
+    static spriteClicked (e: MouseEvent | TouchEvent, el: HTMLElement) {
+        e.preventDefault();
+        e.stopPropagation();
+        var t = e.target as HTMLElement;
+        if (ScratchJr.isEditable() && ScratchJr.getSprite()
+            && (((t.className == 'sname') && (getModelRefAs<string>(el, 'spritethumb') == (ScratchJr.getSprite() as Sprite).id))
+            || (t.className == 'brush'))) {
+            UI.putInPaintEditor(e);
+            return;
+        }
+        if (el.className.indexOf('shakeme') < 0) {
+            el.setAttribute('class', 'spritethumb on');
+        }
+        Thumbs.clickOnSprite(e, el);
+    }
+
+    static putInPaintEditor (e: MouseEvent | TouchEvent) {
+        ScratchJr.unfocus(e);
+        var s = ScratchJr.getSprite() as Sprite;
+        if (!s) {
+            return;
+        }
+        ScratchJr.stopStrips();
+        Paint.open(false, s.md5, s.id, s.name, s.defaultScale, Math.round(s.w), Math.round(s.h));
+    }
+
+    ///////////////////////////////
+    // Setup Stage Variables
+    //////////////////////////////
+
+    static stageArea (inner: HTMLElement) {
+        var outerDiv = newHTML('div', 'centerpanel', inner);
+        var div = newHTML('div', 'stageframe', outerDiv);
+        div.setAttribute('id', 'stageframe');
+        ScratchJr.stage = new Stage(div);
+        Grid.init(div);
+        if (ScratchJr.isEditable()) {
+            UI.creatTopBarClicky(div, 'addtext', 'addText', UI.addText);
+            UI.creatTopBarClicky(div, 'setbkg', 'changeBkg', UI.addBackground);
+        }
+        UI.creatTopBarClicky(div, 'grid', 'gridToggle off', UI.switchGrid);
+        UI.creatTopBarClicky(div, 'go', 'go on', UI.toggleRun);
+        UI.creatTopBarClicky(div, 'resetall', 'resetall', UI.resetAllSprites);
+        UI.creatTopBarClicky(div, 'full', 'fullscreen', ScratchJr.fullScreen);
+        UI.toggleGrid(true);
+    }
+
+    static resetAllSprites (e: MouseEvent) {
+        e.preventDefault();
+        e.stopPropagation();
+        if (ScratchJr.onHold) {
+            return;
+        }
+        ScratchAudio.sndFX('tap.wav');
+        if (!ScratchJr.runtime.inactive()) {
+            ScratchJr.stopStripsFromTop(e);
+        }
+        ScratchJr.resetSprites();
+    }
+
+    static toggleRun (e: MouseEvent) {
+        var isOff = ScratchJr.runtime.inactive();
+        if (isOff) {
+            ScratchJr.runStrips(e);
+        } else {
+            ScratchJr.stopStripsFromTop(e);
+        }
+    }
+
+    static switchGrid () {
+        ScratchAudio.sndFX('tap.wav');
+        UI.toggleGrid(!Grid.hidden);
+    }
+
+    static toggleGrid (b: boolean) {
+        Grid.hide(b);
+        gn('grid')!.className = Grid.hidden ? 'gridToggle off' : 'gridToggle on';
+    }
+
+    static addThemeSelector (parent: HTMLElement) {
+        var themeContainer = newHTML('div', 'infoboxThemeContainer', parent);
+        themeContainer.setAttribute('role', 'radiogroup');
+        themeContainer.setAttribute('aria-label', 'Theme');
+        var themes: Array<{id: string, label: string}> = [
+            { id: 'light', label: '☀️ Light' },
+            { id: 'dark', label: '🌙 Dark' },
+            { id: 'classic', label: '🎨 Classic' }
+        ];
+        var defaultTheme = (window.Settings && (window.Settings as any).defaultTheme) || 'light';
+        var currentTheme = defaultTheme;
+        try {
+            if (typeof localStorage !== 'undefined') {
+                var storedTheme = localStorage.getItem('scratchjr-theme');
+                if (storedTheme) {
+                    currentTheme = storedTheme;
+                }
+            }
+        } catch (e) {
+            // Ignore storage access issues in sandboxed or private contexts
+        }
+        var buttons: HTMLElement[] = [];
+
+        var applyTheme = function (themeId: string) {
+            ScratchAudio.sndFX('tap.wav');
+            currentTheme = themeId;
+            try {
+                localStorage.setItem('scratchjr-theme', themeId);
+            } catch (e) {
+                // ignore
+            }
+            if (typeof document !== 'undefined') {
+                if (document.documentElement) {
+                    document.documentElement.dataset.theme = themeId;
+                }
+                if (document.body) {
+                    document.body.dataset.theme = themeId;
+                }
+                const fr = document.getElementById('frame');
+                if (fr) {
+                    fr.dataset.theme = themeId;
+                }
+            }
+            buttons.forEach(function (b, idx) {
+                var isSelected = themes[idx].id === themeId;
+                b.className = 'themeOptionBtn' + (isSelected ? ' active' : '');
+                b.setAttribute('aria-checked', isSelected ? 'true' : 'false');
             });
+            UI.aspectRatioAdjustment();
+            if (ScratchJr.stage && ScratchJr.stage.currentPage && ScratchJr.getSprite()) {
+                Palette.selectCategory(Palette.numcat);
+            }
+        };
+
+        themes.forEach(function (t) {
+            var btn = newHTML('button', 'themeOptionBtn' + (currentTheme === t.id ? ' active' : ''), themeContainer);
+            btn.textContent = t.label;
+            btn.setAttribute('type', 'button');
+            btn.setAttribute('role', 'radio');
+            btn.setAttribute('aria-checked', currentTheme === t.id ? 'true' : 'false');
+
+            btn.onclick = function (e: MouseEvent) {
+                e.preventDefault();
+                e.stopPropagation();
+                applyTheme(t.id);
+            };
+            btn.onkeydown = function (e: KeyboardEvent) {
+                if (e.key === 'Enter' || e.key === ' ') {
+                    e.preventDefault();
+                    e.stopPropagation();
+                    applyTheme(t.id);
+                }
+            };
+            buttons.push(btn);
         });
     }
 
-    static async loadProjectsFromSqlite (buffer: ArrayBuffer): Promise<number> {
-        var SQL: SqlJsStatic;
-        if (typeof window !== 'undefined' && (window as unknown as { SQL?: SqlJsStatic }).SQL) {
-            SQL = (window as unknown as { SQL: SqlJsStatic }).SQL;
-        } else {
-            SQL = await initSqlJs({
-                locateFile: function (file: string) {
-                    var normalized = file.replace('sql-wasm-browser', 'sql-wasm');
-                    if (typeof window !== 'undefined' && window.location) {
-                        return '../' + normalized;
-                    }
-                    return normalized;
-                }
-            });
-        }
-        var db = new SQL.Database(new Uint8Array(buffer));
-
-        // 1. Validate PROJECTS table
-        var tableCheck = db.exec("SELECT name FROM sqlite_master WHERE type='table' AND (name='PROJECTS' OR name='projects');");
-        if (!tableCheck || tableCheck.length === 0 || !tableCheck[0].values || tableCheck[0].values.length === 0) {
-            db.close();
-            throw new Error('Not a valid ScratchJr database (missing PROJECTS table).');
-        }
-        var projectsTable = String(tableCheck[0].values[0][0]);
-
-        // 2. Extract media from PROJECTFILES if present
-        var pfCheck = db.exec("SELECT name FROM sqlite_master WHERE type='table' AND (name='PROJECTFILES' OR name='projectfiles');");
-        if (pfCheck && pfCheck.length > 0 && pfCheck[0].values && pfCheck[0].values.length > 0) {
-            var pfTable = String(pfCheck[0].values[0][0]);
-            var fileRows = db.exec('SELECT * FROM ' + pfTable + ';');
-            if (fileRows && fileRows.length > 0) {
-                var pfCols = fileRows[0].columns.map(function (c: string) { return c.toUpperCase(); });
-                var md5Idx = pfCols.indexOf('MD5');
-                var contentsIdx = pfCols.indexOf('CONTENTS');
-                if (md5Idx >= 0 && contentsIdx >= 0) {
-                    var values = fileRows[0].values;
-                    var assetPromises: Promise<void>[] = [];
-                    for (var r = 0; r < values.length; r++) {
-                        var row = values[r];
-                        var md5 = String(row[md5Idx] || '');
-                        var contents = String(row[contentsIdx] || '');
-                        if (!md5 || !contents) continue;
-                        var parts = md5.split('.');
-                        var ext = parts.pop() || '';
-                        var baseName = parts.join('.');
-                        if (!ext || !baseName) continue;
-                        (function (c: string, b: string, e: string) {
-                            assetPromises.push(new Promise<void>(function (resolve) {
-                                PlatformBridge.setmedianame(c, b, e, function () { resolve(); });
-                            }));
-                        }(contents, baseName, ext));
-                    }
-                    await Promise.all(assetPromises);
-                }
+    static creatTopBarClicky (p: HTMLElement, str: string, mstyle: string, fcn: (e: MouseEvent) => void) {
+        var toggle = newHTML('div', mstyle, p);
+        toggle.onmousedown = fcn;
+        toggle.setAttribute('id', str);
+        toggle.setAttribute('role', 'button');
+        toggle.setAttribute('tabindex', '0');
+        toggle.onkeydown = function (evt: KeyboardEvent) {
+            if (evt.key === 'Enter' || evt.key === ' ') {
+                evt.preventDefault();
+                fcn(evt as unknown as MouseEvent);
             }
-        }
-
-        // 3. Extract projects from PROJECTS table
-        var projectRows = db.exec('SELECT * FROM ' + projectsTable + " WHERE DELETED IS NULL OR (DELETED != 'YES' AND DELETED != '1' AND DELETED != 'true');");
-        if (!projectRows || projectRows.length === 0 || !projectRows[0].values) {
-            db.close();
-            return 0;
-        }
-
-        var cols = projectRows[0].columns.map(function (c: string) { return c.toUpperCase(); });
-        var nameIdx = cols.indexOf('NAME');
-        var jsonIdx = cols.indexOf('JSON');
-        var thumbIdx = cols.indexOf('THUMBNAIL');
-        var verIdx = cols.indexOf('VERSION');
-
-        var importedCount = 0;
-        var pValues = projectRows[0].values;
-        for (var p = 0; p < pValues.length; p++) {
-            try {
-                var pRow = pValues[p];
-                var rawName = nameIdx >= 0 ? String(pRow[nameIdx] || 'Project') : 'Project';
-                var rawJson = jsonIdx >= 0 ? (pRow[jsonIdx] as string) : null;
-                var rawThumb = thumbIdx >= 0 ? (pRow[thumbIdx] as string) : null;
-                var rawVer = verIdx >= 0 ? String(pRow[verIdx] || '') : '';
-
-                var record: Record<string, unknown> = {
-                    name: rawName,
-                    version: rawVer || window.Settings?.scratchJrVersion || '1.0.0',
-                    mtime: Date.now().toString(),
-                };
-                if (rawJson) {
-                    record.json = rawJson;
-                }
-                if (rawThumb) {
-                    record.thumbnail = rawThumb;
-                }
-
-                await (function (rec: Record<string, unknown>) {
-                    return new Promise<void>(function (resolve) {
-                        IO.uniqueProjectName(rec as Parameters<typeof IO.uniqueProjectName>[0], function (uniqueRec) {
-                            var recWithThumb = uniqueRec as { thumbnail?: unknown };
-                            if (!recWithThumb.thumbnail) {
-                                recWithThumb.thumbnail = JSON.stringify({ pagecount: 1, md5: '' });
-                            }
-                            IO.createProject(uniqueRec as unknown as ProjectRecord, function () {
-                                importedCount++;
-                                resolve();
-                            });
-                        });
-                    });
-                }(record));
-            } catch (err) {
-                console.warn('Skipping corrupted project record:', err);
-            }
-        }
-
-        db.close();
-        return importedCount;
-    }
-}
-
-// Read-only debug/test seam
-declare global {
-    interface Window {
-        __ioDebug?: {
-            zipProject: (ref: string, fcn: (contents: string) => void) => void;
-            loadProjectFromSjr: (b64data: string) => void;
-            loadProjectsFromSqlite: (buffer: ArrayBuffer) => Promise<number>;
         };
+        var labels: Record<string, string> = {
+            addtext: 'Add Text',
+            setbkg: 'Change Background',
+            grid: 'Toggle Grid',
+            go: 'Run Scripts / Stop',
+            resetall: 'Reset Characters',
+            full: 'Toggle Fullscreen'
+        };
+        if (labels[str]) {
+            toggle.setAttribute('aria-label', labels[str]);
+        }
     }
-}
 
-if (typeof window !== 'undefined') {
-    window.__ioDebug = {
-        zipProject: (ref, fcn) => IO.zipProject(ref, fcn),
-        loadProjectFromSjr: (b64) => IO.loadProjectFromSjr(b64),
-        loadProjectsFromSqlite: (buffer) => IO.loadProjectsFromSqlite(buffer),
-    };
+    static fullscreenControls () {
+        UI.nextpage = newHTML('div', 'nextpage off', frame);
+        UI.prevpage = newHTML('div', 'nextpage off', frame);
+        UI.nextpage.onmousedown = UI.nextPage;
+        UI.prevpage.onmousedown = UI.prevPage;
+    }
+
+    static updatePageControls () {
+        var n = ScratchJr.stage.pages.indexOf(ScratchJr.stage.currentPage);
+        if (n == 0) {
+            UI.prevpage.setAttribute('class', 'prevpage off');
+        } else {
+            UI.prevpage.setAttribute('class', 'prevpage on');
+        }
+        if (n == (ScratchJr.stage.pages.length - 1)) {
+            UI.nextpage.setAttribute('class', 'nextpage off');
+        } else {
+            UI.nextpage.setAttribute('class', 'nextpage on');
+        }
+    }
+
+    static nextPage (e: MouseEvent) {
+        e.preventDefault();
+        e.stopPropagation();
+        var n = ScratchJr.stage.pages.indexOf(ScratchJr.stage.currentPage);
+        n++;
+        if (n >= ScratchJr.stage.pages.length) {
+            return;
+        }
+        ScratchJr.stage.setPage(ScratchJr.stage.pages[n], false);
+    }
+
+    static prevPage (e: MouseEvent) {
+        e.preventDefault();
+        e.stopPropagation();
+        var n = ScratchJr.stage.pages.indexOf(ScratchJr.stage.currentPage);
+        if (n < 1) {
+            return;
+        }
+        ScratchJr.stage.setPage(ScratchJr.stage.pages[n - 1], false);
+    }
+
+    static enterFullScreen () {
+        var w = Math.min(getDocumentWidth(), frame.offsetWidth);
+        var h = Math.max(getDocumentHeight(), frame.offsetHeight);
+        frame.appendChild(gn('stage')!);
+        var list = ['go', 'full'];
+        for (var i = 0; i < list.length; i++) {
+            gn(list[i])!.className = gn(list[i])!.className + ' presentationmode';
+            frame.appendChild(gn(list[i])!);
+        }
+        const stageOwner = getModelRefAs<Stage>(gn('stage') as HTMLElement, 'stage')!;
+        var scale = Math.min((w - (136 * scaleMultiplier)) / stageOwner.width, h / stageOwner.height);
+        var dx = Math.floor((w - (stageOwner.width * scale)) / 2);
+        var dy = Math.floor((h - (stageOwner.height * scale)) / 2);
+
+        ScratchJr.stage.setStageScaleAndPosition(scale, dx / scale, dy / scale);
+
+        stageOwner.currentZoom = Math.floor(scale * 100) / 100;
+        gn('stage')!.style.webkitTextSizeAdjust = Math.floor(stageOwner.currentZoom * 100) + '%';
+        (document.body.parentNode as HTMLElement).style.background = 'black';
+        gn('stage')!.setAttribute('class', 'stage fullscreen');
+        UI.nextpage.setAttribute('class', 'nextpage on');
+    }
+
+    static quitFullScreen () {
+        var div = gn('stageframe')!;
+        div.appendChild(gn('stage')!);
+        ScratchJr.stage.setStageScaleAndPosition(scaleMultiplier, 46, 74);
+        gn('go')!.className = 'go off nopresent';
+        div.appendChild(gn('go')!);
+        gn('full')!.className = 'fullscreen';
+        div.appendChild(gn('full')!);
+        const stageOwner = getModelRefAs<Stage>(gn('stage') as HTMLElement, 'stage')!;
+        stageOwner.currentZoom = 1;
+        gn('stage')!.style.webkitTextSizeAdjust = '100%';
+        (document.body.parentNode as HTMLElement).style.background = 'none';
+        gn('stage')!.setAttribute('class', 'stage normal');
+        UI.nextpage.setAttribute('class', 'nextpage off');
+        UI.prevpage.setAttribute('class', 'nextpage off');
+        ScratchJr.stage.setViewPage(ScratchJr.stage.currentPage);
+        Thumbs.updateSprites();
+        Thumbs.updatePages();
+    }
+
+    //////////////////////////////////////
+    //   Right panel
+    /////////////////////////////////////
+
+    static rightPanel (div: HTMLElement) {
+        var rp = newHTML('div', 'rightpanel', div);
+        var tb = newHTML('div', 'pages', rp);
+        tb.setAttribute('id', 'pages');
+        var ndiv = newHTML('div', 'pagescc', tb);
+        ndiv.setAttribute('id', 'pagecc');
+    }
+
+    //////////////////////////////////////
+    //   Tools
+    /////////////////////////////////////
+
+    static addSprite (e: MouseEvent & { touches?: TouchList }) {
+        if (e && 'isPrimary' in e && !(e as PointerEvent).isPrimary) {
+            return;
+        }
+        if (e && e.touches && e.touches.length > 1) {
+            return;
+        }
+        if (ScratchJr.onHold) {
+            return;
+        }
+        if (e && typeof e.preventDefault === 'function') {
+            e.preventDefault();
+            e.stopPropagation();
+        }
+        // In legacy classic mode, addsprite.png had blank transparent pixels on the right side of the strip,
+        // so pointer clicks beyond 167px were discarded. Keyboard activations and modern themes are fully clickable.
+        const isClassic = typeof document !== 'undefined' && document.documentElement.dataset.theme === 'classic';
+        const isPointer = e && ((e as unknown) instanceof MouseEvent || (typeof TouchEvent !== 'undefined' && (e as unknown) instanceof TouchEvent));
+        if (isClassic && isPointer && typeof (e as MouseEvent).clientX === 'number') {
+            var pt = Events.getTargetPoint(e);
+            var targetEl = (e.currentTarget || e.target) as HTMLElement;
+            if (pt && targetEl && pt.x > (globalx(targetEl) + (167 * scaleMultiplier))) {
+                return;
+            }
+        }
+        ScratchAudio.sndFX('tap.wav');
+        ScratchJr.stopStrips();
+        ScratchJr.unfocus(e);
+        if (Events.dragthumbnail) {
+            Events.mouseUp(e);
+        }
+        Library.open('costumes');
+    }
+
+    static addBackground (e: MouseEvent) {
+        if (ScratchJr.onHold) {
+            return;
+        }
+        e.preventDefault();
+        e.stopPropagation();
+        ScratchJr.stopStrips();
+        ScratchJr.unfocus(e);
+        if (Events.dragthumbnail) {
+            Events.mouseUp(e);
+        }
+        Library.open('backgrounds');
+    }
+
+    static addText (e: MouseEvent) {
+        if (ScratchJr.onHold) {
+            return;
+        }
+        e.preventDefault();
+        e.stopPropagation();
+        ScratchJr.unfocus(e);
+        ScratchJr.stage.currentPage.createText();
+    }
+
+    //////////////////////////////////
+    // Key Handling in TextBox
+    //////////////////////////////////
+
+    static createFormForText (p: HTMLElement) {
+        var tf = newHTML('div', 'pagetext off', p);
+        tf.setAttribute('id', 'textbox');
+        var activetb = newHTML('form', 'pageform', tf) as HTMLFormElement;
+        activetb.name = 'activetextbox';
+        activetb.id = 'myform';
+        activetb.textsprite = null;
+        var field = newTextInput(activetb, 'text');
+        field.name = 'typing';
+        field.setAttribute('class', 'edittext');
+        field.maxLength = 50;
+        field.onkeypress = null;
+        field.autocomplete = 'off';
+        field.autocorrect = false;
+        field.onblur = null;
+        activetb.onsubmit = null;
+        var ta = newHTML('div', 'pagetextactions', tf);
+        var clicky = newHTML('div', 'fontsizeText off', ta);
+        clicky.setAttribute('id', 'fontsizebutton');
+        clicky.onmousedown = UI.openFontSizeMenu;
+        var fontBtn = newHTML('div', 'fontfamilyText off', ta);
+        fontBtn.setAttribute('id', 'fontfamilybutton');
+        fontBtn.onmousedown = UI.openFontFamilyMenu;
+        var col = newHTML('div', 'changecolorText off', ta);
+        col.setAttribute('id', 'fontcolorbutton');
+
+        col.onmousedown = UI.topLevelColor;
+        UI.createColorMenu(tf);
+        UI.createTextSizeMenu(tf);
+        UI.createFontFamilyMenu(tf);
+    }
+
+    static createColorMenu (div: HTMLElement) {
+        var swatchlist = BlockSpecs.fontcolors;
+        var spal = newHTML('div', 'textuicolormenu off', div);
+        spal.setAttribute('id', 'textcolormenu');
+        for (var i = 0; i < swatchlist.length; i++) {
+            var colour = newHTML('div', 'textcolorbucket', spal);
+            // bucket
+            var sf = newHTML('div', 'swatchframe', colour);
+            var sc = newHTML('div', 'swatchcolor', sf);
+            sc.style.background = swatchlist[i];
+            //
+            sf = newHTML('div', 'splasharea off', colour);
+            Paint.setSplashColor(sf, Paint.splash, swatchlist[i]);
+            Paint.addImageUrl(sf, Paint.splashshade);
+            colour.onmousedown = UI.setTextColor;
+        }
+        UI.setMenuTextColor(gn('textcolormenu')!.childNodes[9] as HTMLElement);
+    }
+
+    static createTextSizeMenu (div: HTMLElement) {
+        var sizes = BlockSpecs.fontsizes;
+        var spal = newHTML('div', 'textuifont off', div);
+        spal.setAttribute('id', 'textfontsizes');
+        for (var i = 0; i < sizes.length; i++) {
+            var textuisize = newHTML('div', 'textuisize t' + (i + 1), spal) as HTMLElement & { fs?: number };
+            textuisize.fs = sizes[i];
+            var sf = newHTML('span', undefined, textuisize);
+            sf.textContent = 'A';
+            textuisize.onmousedown = UI.setTextSize;
+        }
+        UI.setMenuTextSize(gn('textfontsizes')!.childNodes[5] as HTMLElement & { fs?: number });
+    }
+
+    static setMenuTextColor (t: HTMLElement) {
+        const colorNode = t.childNodes[0].childNodes[0] as HTMLElement;
+        var c = colorNode.style.backgroundColor;
+        for (var i = 0; i < gn('textcolormenu')!.childElementCount; i++) {
+            const colorMenuChild = gn('textcolormenu')!.childNodes[i] as HTMLElement;
+            const colorDot = colorMenuChild.childNodes[0].childNodes[0] as HTMLElement;
+            var mycolor = colorDot.style.backgroundColor;
+            if (c == mycolor) {
+                (colorMenuChild.childNodes[1] as HTMLElement).setAttribute('class', 'splasharea on');
+            } else {
+                (colorMenuChild.childNodes[1] as HTMLElement).setAttribute('class', 'splasharea off');
+            }
+        }
+    }
+
+    static setMenuTextSize (t: HTMLElement & { fs?: number }) {
+        var c = t.fs;
+        for (var i = 0; i < gn('textfontsizes')!.childElementCount; i++) {
+            var kid = gn('textfontsizes')!.childNodes[i] as HTMLElement & { fs?: number };
+            var fs = kid.fs;
+            var ckid = kid.className.split(' ')[1];
+            if (c == fs) {
+                (gn('textfontsizes')!.childNodes[i] as HTMLElement).className = 'textuisize ' + ckid + ' on';
+            } else {
+                (gn('textfontsizes')!.childNodes[i] as HTMLElement).className = 'textuisize ' + ckid + ' off';
+            }
+        }
+    }
+
+    /////////////////////////////////////////////////////////
+    // Text color and size
+    /////////////////////////////////////////////////////////
+
+    static topLevelColor (e: MouseEvent) {
+        e.preventDefault();
+        e.stopPropagation();
+        if (gn('fontcolorbutton')!.className == 'changecolorText on') {
+            gn('fontcolorbutton')!.className = 'changecolorText off';
+            gn('textcolormenu')!.className = 'textuicolormenu off';
+        } else {
+            gn('fontsizebutton')!.className = 'fontsizeText off';
+            gn('textfontsizes')!.className = 'textuifont off';
+            if (gn('fontfamilybutton')) {
+                gn('fontfamilybutton')!.className = 'fontfamilyText off';
+            }
+            if (gn('textfontfamilies')) {
+                gn('textfontfamilies')!.className = 'textuifont textuifamilies off';
+            }
+            var text = namedForms.activetextbox.textsprite;
+            // Legacy: indexOf over the sprite object never matches (always -1)
+            var indx = BlockSpecs.fontcolors.indexOf(text as unknown as string);
+            if (indx > -1) {
+                UI.setMenuTextColor(gn('textcolormenu')!.childNodes[indx] as HTMLElement);
+            }
+            gn('textcolormenu')!.className = 'textuicolormenu on';
+            gn('fontcolorbutton')!.className = 'changecolorText on';
+        }
+    }
+
+    static setTextColor (e: MouseEvent & { touches?: TouchList }) {
+        if (e.touches && (e.touches.length > 1)) {
+            return;
+        }
+        e.preventDefault();
+        e.stopPropagation();
+        let t: HTMLElement | null = e.target as HTMLElement;
+        var b: boolean | HTMLElement | null = 'textcolorbucket' != t.className;
+        while (b) {
+            t = t!.parentNode as HTMLElement | null;
+            b = t && ('textcolorbucket' != t.className);
+        }
+        if (!t) {
+            return;
+        }
+        ScratchAudio.sndFX('splash.wav');
+        UI.setMenuTextColor(t);
+        var text = namedForms.activetextbox.textsprite;
+        var c = (t.childNodes[0].childNodes[0] as HTMLElement).style.background;
+        text!.setColor!(c);
+        const textOwnerPage = getModelRefAs<Page>(text!.div!.parentNode as HTMLElement, 'page')!;
+        Undo.record({
+            action: 'edittext',
+            where: textOwnerPage.id,
+            who: text!.id
+        });
+        ScratchJr.storyStart('UI.setTextColor'); // Record a change for sample projects in story-starter mode
+        var ti = namedForms.activetextbox.typing;
+        ti.style.color = c;
+    }
+
+    static openFontSizeMenu (e: MouseEvent) {
+        e.preventDefault();
+        e.stopPropagation();
+        if (gn('fontsizebutton')!.className == 'fontsizeText on') {
+            gn('fontsizebutton')!.className = 'fontsizeText off';
+            gn('textfontsizes')!.className = 'textuifont off';
+        } else {
+            gn('fontcolorbutton')!.className = 'changecolorText off';
+            gn('textcolormenu')!.className = 'textuicolormenu off';
+            if (gn('fontfamilybutton')) {
+                gn('fontfamilybutton')!.className = 'fontfamilyText off';
+            }
+            if (gn('textfontfamilies')) {
+                gn('textfontfamilies')!.className = 'textuifont textuifamilies off';
+            }
+            var text = namedForms.activetextbox.textsprite;
+            var indx = BlockSpecs.fontsizes.indexOf(text!.fontsize!);
+            if (indx > -1) {
+                UI.setMenuTextSize(gn('textfontsizes')!.childNodes[indx] as HTMLElement & { fs?: number });
+            }
+            gn('textfontsizes')!.className = 'textuifont on';
+            gn('fontsizebutton')!.className = 'fontsizeText on';
+        }
+    }
+
+    static setTextSize (e: MouseEvent) {
+        e.preventDefault();
+        e.stopPropagation();
+        var t: (HTMLElement & { fs?: number }) | null = e.target as HTMLElement;
+        if (t.nodeName == 'SPAN') {
+            t = t.parentNode as HTMLElement | null;
+        }
+        if (!t) {
+            return;
+        }
+        var ckid = t.className.split(' ')[0];
+        if (ckid != 'textuisize') {
+            return;
+        }
+        UI.setMenuTextSize(t);
+        var text = namedForms.activetextbox.textsprite;
+        text!.setFontSize!(t.fs!);
+        const textOwnerPage = getModelRefAs<Page>(text!.div!.parentNode as HTMLElement, 'page')!;
+        Undo.record({
+            action: 'edittext',
+            where: textOwnerPage.id,
+            who: text!.id
+        });
+        ScratchJr.storyStart('UI.setTextSize'); // Record a change for sample projects in story-starter mode
+        var ti = namedForms.activetextbox.typing;
+        ti.style.fontSize = (t.fs! * scaleMultiplier) + 'px';
+        setProps(namedForms.activetextbox.style, {
+            height: ((t.fs! + 10) * scaleMultiplier) + 'px'
+        });
+    }
+
+    static createFontFamilyMenu (div: HTMLElement) {
+        var spal = newHTML('div', 'textuifont textuifamilies off', div);
+        spal.setAttribute('id', 'textfontfamilies');
+        for (var i = 0; i < CURATED_FONTS.length; i++) {
+            var f = CURATED_FONTS[i];
+            var item = newHTML('div', 'textuifamily font-' + f.id, spal) as HTMLElement & { fontObj?: SjrFont };
+            item.fontObj = f;
+            var sf = newHTML('span', undefined, item);
+            sf.textContent = f.name;
+            sf.style.fontFamily = f.fontFamily;
+            item.onmousedown = UI.setFontFamily;
+        }
+        UI.setMenuFontFamily((window.Settings && (window.Settings as any).textSpriteFont) || 'roboto');
+    }
+
+    static openFontFamilyMenu (e: MouseEvent) {
+        e.preventDefault();
+        e.stopPropagation();
+        if (gn('fontfamilybutton')!.className == 'fontfamilyText on') {
+            gn('fontfamilybutton')!.className = 'fontfamilyText off';
+            gn('textfontfamilies')!.className = 'textuifont textuifamilies off';
+        } else {
+            gn('fontsizebutton')!.className = 'fontsizeText off';
+            gn('textfontsizes')!.className = 'textuifont off';
+            gn('fontcolorbutton')!.className = 'changecolorText off';
+            gn('textcolormenu')!.className = 'textuicolormenu off';
+            var text = namedForms.activetextbox.textsprite;
+            var activeFamily = (text as any)?.fontFamily || (window.Settings && (window.Settings as any).textSpriteFont) || 'Roboto';
+            UI.setMenuFontFamily(activeFamily);
+            gn('textfontfamilies')!.className = 'textuifont textuifamilies on';
+            gn('fontfamilybutton')!.className = 'fontfamilyText on';
+        }
+    }
+
+    static setMenuFontFamily (fontIdOrFamily: string) {
+        var menu = gn('textfontfamilies');
+        if (!menu) return;
+        var target = (fontIdOrFamily || 'roboto').toLowerCase().trim();
+        var anyMatched = false;
+        for (var i = 0; i < menu.childElementCount; i++) {
+            var item = menu.childNodes[i] as HTMLElement & { fontObj?: SjrFont };
+            var f = item.fontObj;
+            var isMatch = false;
+            if (f) {
+                var fId = (f.id || '').toLowerCase();
+                var fName = (f.name || '').toLowerCase();
+                var fFamily = (f.fontFamily || '').toLowerCase();
+                isMatch = (fId === target || fFamily === target || fFamily.indexOf(target) >= 0 || target.indexOf(fId) >= 0 || target.indexOf(fName) >= 0);
+            }
+            if (isMatch) anyMatched = true;
+            item.className = 'textuifamily font-' + (f ? f.id : '') + (isMatch ? ' on' : ' off');
+        }
+        if (!anyMatched && menu.childElementCount > 0) {
+            var first = menu.childNodes[0] as HTMLElement & { fontObj?: SjrFont };
+            first.className = 'textuifamily font-' + (first.fontObj ? first.fontObj.id : 'roboto') + ' on';
+        }
+    }
+
+    static setFontFamily (e: MouseEvent) {
+        e.preventDefault();
+        e.stopPropagation();
+        var t: (HTMLElement & { fontObj?: SjrFont }) | null = e.target as HTMLElement;
+        if (t.nodeName === 'SPAN') {
+            t = t.parentNode as (HTMLElement & { fontObj?: SjrFont }) | null;
+        }
+        if (!t || !t.fontObj) return;
+        ScratchAudio.sndFX('tap.wav');
+        UI.setMenuFontFamily(t.fontObj.id);
+        var text = namedForms.activetextbox.textsprite;
+        if (text && text.setFontFamily) {
+            text.setFontFamily(t.fontObj.fontFamily);
+            var textOwnerPage = getModelRefAs<Page>(text.div!.parentNode as HTMLElement, 'page')!;
+            Undo.record({
+                action: 'edittext',
+                where: textOwnerPage.id,
+                who: text.id
+            });
+            ScratchJr.storyStart('UI.setFontFamily');
+            var ti = namedForms.activetextbox.typing;
+            if (ti) {
+                ti.style.fontFamily = t.fontObj.fontFamily;
+            }
+        }
+    }
+
+    ///////////////////////////////////////////
+    // UI clear
+    /////////////////////////////////////////
+
+    static clear () {
+        var costumes = gn('spritecc')!;
+        while (costumes.childElementCount > 0) {
+            costumes.removeChild(costumes.childNodes[0]);
+        }
+        var pthumbs = gn('pagecc')!;
+        while (pthumbs.childElementCount > 0) {
+            pthumbs.removeChild(pthumbs.childNodes[0]);
+        }
+    }
 }
