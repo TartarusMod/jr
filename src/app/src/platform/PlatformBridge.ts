@@ -421,14 +421,14 @@ export default class PlatformBridge {
 
     // Process and store base64-encoded .SJR file
     static loadProjectFromSjr (b64data: string) {
-        return IO.loadProjectFromSjr(b64data).then(async function () {
+        return IO.loadProjectFromSjr(b64data).then(async function (newProjectId: unknown) {
             await PlatformBridge.flushDatabase();
-            if (typeof window !== 'undefined' && (window as unknown as { Home?: { displayYourProjects?: () => void } }).Home?.displayYourProjects) {
-                ScratchAudio.sndFX('snap.wav');
-                (window as unknown as { Home: { displayYourProjects: () => void } }).Home.displayYourProjects();
-            } else {
-                window.location.reload();
+            if (!newProjectId || Number(newProjectId) <= 0) {
+                throw new Error('The imported project did not return a valid project ID.');
             }
+            ScratchAudio.sndFX('snap.wav');
+            // Match the normal Home screen project-opening flow.
+            window.location.href = 'editor.html?pmd5=' + encodeURIComponent(String(newProjectId)) + '&mode=edit';
         }).catch(function (err: Error) {
             var frame = gn('frame');
             var errorMessage = 'Couldn\'t load share -- project data corrupted. ' + (err ? err.message : '');
