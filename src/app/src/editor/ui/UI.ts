@@ -295,41 +295,34 @@ export default class UI {
         okclicky = newHTML('div', 'paintdone', infobox);
         newHTML('div', 'infoboxlogo', infobox);
         var nameField = UI.addEditableName(infobox);
-        var staticinfo = newHTML('div', 'fixedinfo', infobox);
-        var author = newHTML('div', 'infolabel', staticinfo);
-        author.setAttribute('id', 'deviceName');
-
         UI.addThemeSelector(infobox);
 
         if (window.Settings!.shareEnabled) {
-            // Sharing
-            var shareButtons = newHTML('div', 'infoboxShareButtons', infobox);
+            // Project file actions
+            var fileButtons = newHTML('div', 'infoboxShareButtons', infobox);
 
-            var shareEmail = newHTML('div', 'infoboxShareButton', shareButtons);
-            shareEmail.id = 'infoboxShareButtonEmail';
-            shareEmail.textContent = Localization.localize('SHARING_BY_EMAIL');
-            shareEmail.style.float = 'left';
+            var downloadButton = newHTML('div', 'infoboxShareButton', fileButtons);
+            downloadButton.id = 'infoboxShareButtonDownload';
+            downloadButton.textContent = 'Download';
+            downloadButton.style.float = 'left';
 
-            var shareAirdrop = newHTML('div', 'infoboxShareButton', shareButtons);
-            shareAirdrop.id = 'infoboxShareButtonAirdrop';
-            shareAirdrop.textContent = Localization.localize('SHARING_BY_AIRDROP');
-            shareAirdrop.style.float = 'right';
-            shareAirdrop.onmousedown = function (e: MouseEvent) {
+            var openButton = newHTML('div', 'infoboxShareButton', fileButtons);
+            openButton.id = 'infoboxShareButtonOpen';
+            openButton.textContent = 'Open';
+            openButton.style.float = 'right';
+
+            var fileLoadingGif = newHTML('img', 'infoboxShareLoading', fileButtons) as HTMLImageElement;
+            fileLoadingGif.src = './assets/ui/loader.png';
+
+            downloadButton.onmousedown = function (e: MouseEvent) {
                 UI.parentalGate(e, function (e: MouseEvent) {
-                    UI.infoDoShare(e, nameField, shareLoadingGif, 1);
+                    UI.infoDoDownload(e, nameField, fileLoadingGif);
                 });
             };
 
-            PlatformBridge.deviceName(function (name) {
-                gn('deviceName')!.textContent = name;
-            });
-
-            var shareLoadingGif = newHTML('img', 'infoboxShareLoading', shareButtons) as HTMLImageElement;
-            shareLoadingGif.src = './assets/ui/loader.png';
-
-            shareEmail.onmousedown = function (e: MouseEvent) {
-                UI.parentalGate(e, function (e: MouseEvent) {
-                    UI.infoDoShare(e, nameField, shareLoadingGif, 0);
+            openButton.onmousedown = function (e: MouseEvent) {
+                UI.parentalGate(e, function () {
+                    UI.infoDoOpen(fileLoadingGif);
                 });
             };
         }
@@ -408,41 +401,98 @@ export default class UI {
     +    shareType: which dialog to show - 0 for email; 1 for airdrop
     + */
 
-    static infoDoShare (evt: MouseEvent, nameField: HTMLInputElement, shareLoadingGif: HTMLElement, shareType: number) {
+    // Save the current project and download it as a .sjr file.
+    static infoDoDownload (evt: MouseEvent, nameField: HTMLInputElement, loadingGif: HTMLElement) {
         ScratchAudio.sndFX('tap.wav');
-        shareLoadingGif.style.visibility = 'visible';
-        nameField.blur(); // Hide the keyboard for name changes
+        loadingGif.style.visibility = 'visible';
+        nameField.blur();
 
-        setTimeout(saveAndShare, 500); // 500ms delay to wait for loading GIF to show and keyboard to hide
-
-        PlatformBridge.analyticsEvent('editor', 'share_button', (shareType == 0) ? 'email' : 'airdrop');
-
-        function saveAndShare () {
-            // Save the project's new name
+        setTimeout(function () {
             UI.handleTextFieldSave(true);
-
-            // Save any changes made to the project
-            ScratchJr.onHold = true; // Freeze the editing UI
+            ScratchJr.onHold = true;
             ScratchJr.stopStripsFromTop(evt);
 
             Project.prepareToSave(ScratchJr.currentProject!, function () {
                 Alert.close();
-
-                // Package the project as a .sjr file
                 IO.zipProject(ScratchJr.currentProject!, function (contents: string) {
-                    ScratchJr.onHold = false; // Unfreeze the editing UI
-                    var emailSubject = Localization.localize('SHARING_EMAIL_SUBJECT', {
-                        PROJECT_NAME: IO.shareName
-                    });
-                    // Host bridge signature receives the numeric share type (0 email / 1 airdrop)
-                    PlatformBridge.sendSjrToShareDialog(IO.zipFileName, emailSubject, Localization.localize('SHARING_EMAIL_TEXT'), shareType as unknown as string, contents);
+                    ScratchJr.onHold = false;
+                    loadingGif.style.visibility = 'hidden';
 
-                    shareLoadingGif.style.visibility = 'hidden';
+                    try {
+                        var binary = atob(contents);
+                        var bytes = new Uint8Array(binary.length);
+                        for (var i = 0; i < binary.length; i++) {
+                            bytes[i] = binary.charCodeAt(i);
+                        }
+                        var blob = new Blob([bytes], { type: 'application/zip' });
+                        var url = URL.createObjectURL(blob);
+                        var link = document.createElement('a');
+                        link.href = url;
+                        link.download = (IO.zipFileName || 'Project') + '.sjr';
+                        document.body.appendChild(link);
+                        link.click();
+                        document.body.removeChild(link);
+                        window.setTimeout(function () {
+                            URL.revokeObjectURL(url);
+                        }, 1000);
+                    } catch (err) {
+                        console.error('Could not download project:', err);
+                        Alert.open(gn('frame')!, gn('frame')!, 'Could not download this project.', '#ff0000');
+                    }
                 });
             });
-        }
+        }, 500);
+
+        PlatformBridge.analyticsEvent('editor', 'project_file', 'download');
     }
 
+    // Open a .sjr file selected by the user and import it into the project list.
+    static infoDoOpen (loadingGif: HTMLElement) {
+        ScratchAudio.sndFX('tap.wav');
+        var fileInput = document.createElement('input');
+        fileInput.type = 'file';
+        fileInput.accept = '.sjr,application/zip';
+        fileInput.style.display = 'none';
+        document.body.appendChild(fileInput);
+
+        fileInput.onchange = function () {
+            var file = fileInput.files && fileInput.files[0];
+            if (!file) {
+                document.body.removeChild(fileInput);
+                return;
+            }
+
+            loadingGif.style.visibility = 'visible';
+            var reader = new FileReader();
+            reader.onload = function () {
+                var result = String(reader.result || '');
+                var comma = result.indexOf(',');
+                var base64 = comma >= 0 ? result.substring(comma + 1) : '';
+                document.body.removeChild(fileInput);
+
+                if (!base64) {
+                    loadingGif.style.visibility = 'hidden';
+                    Alert.open(gn('frame')!, gn('frame')!, 'Could not read that project file.', '#ff0000');
+                    return;
+                }
+
+                PlatformBridge.loadProjectFromSjr(base64).then(function () {
+                    loadingGif.style.visibility = 'hidden';
+                }).catch(function () {
+                    loadingGif.style.visibility = 'hidden';
+                });
+            };
+            reader.onerror = function () {
+                loadingGif.style.visibility = 'hidden';
+                document.body.removeChild(fileInput);
+                Alert.open(gn('frame')!, gn('frame')!, 'Could not read that project file.', '#ff0000');
+            };
+            reader.readAsDataURL(file);
+        };
+
+        fileInput.click();
+        PlatformBridge.analyticsEvent('editor', 'project_file', 'open');
+    }
 
     static addEditableName (p: HTMLElement) {
         var pname = newHTML('form', 'projectname', p) as HTMLFormElement;
