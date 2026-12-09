@@ -159,7 +159,7 @@ function indexGohome () {
         doNext();
     });
     function doNext () {
-        window.location.href = 'home.html';
+        window.location.href = '#';
     }
 }
 
@@ -167,7 +167,7 @@ function indexGoSettings () {
     // Switch to the settings selection page
     // Triggered by tapping the gear icon in the top right
     ScratchAudio.sndFX('tap.wav');
-    window.location.href = 'home.html?place=gear';
+    window.location.href = '#?place=gear';
 }
 
 function indexGettingstarted () {
@@ -204,7 +204,7 @@ function indexSetUsage (e: MouseEvent) {
 // For PBS KIDS edition only
 function indexInfo () {
     ScratchAudio.sndFX('tap.wav');
-    window.location.href = 'home.html?place=book';
+    window.location.href = '#?place=book';
 }
 
 function indexMoreApps () {
