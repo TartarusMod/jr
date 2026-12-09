@@ -1,11 +1,10 @@
+
 <!DOCTYPE html>
 <html lang="en">
 <head>
     <meta charset="UTF-8">
     <meta name="viewport" content="width=device-width, initial-scale=1.0">
     <title>CattyMod Jr</title>
-
-    <script src="https://cattymod.app/assets/navbar.js" defer></script>
 
     <style>
         * {
@@ -47,6 +46,19 @@
     </div>
 
     <script>
+        let navbarScript = null;
+        let navbarLoaded = false;
+
+        function shouldHideNavbar() {
+            const isPortrait = window.innerHeight >= window.innerWidth;
+
+            if (isPortrait) {
+                return window.innerWidth <= 500;
+            } else {
+                return window.innerHeight <= 500;
+            }
+        }
+
         function updateJrHeight() {
             const navbar = document.querySelector('.cattymod-navbar-wrapper');
             const notice = document.querySelector('.cattymod-external-notice');
@@ -67,10 +79,52 @@
             );
         }
 
-        window.addEventListener('load', () => {
-            updateJrHeight();
+        function updateNavbar() {
+            const hide = shouldHideNavbar();
 
-            const observer = new MutationObserver(updateJrHeight);
+            if (hide) {
+                // Remove the navbar if the screen is too small.
+                if (navbarScript) {
+                    navbarScript.remove();
+                    navbarScript = null;
+                }
+
+                navbarLoaded = false;
+
+                // Hide any existing navbar elements.
+                document.querySelectorAll(
+                    '.cattymod-navbar-wrapper, .cattymod-external-notice'
+                ).forEach(element => {
+                    element.style.display = 'none';
+                });
+
+            } else {
+                // Load the navbar only when needed.
+                if (!navbarLoaded) {
+                    navbarScript = document.createElement('script');
+                    navbarScript.src = 'https://cattymod.app/assets/navbar.js';
+                    navbarScript.defer = true;
+                    document.body.appendChild(navbarScript);
+
+                    navbarLoaded = true;
+                }
+
+                document.querySelectorAll(
+                    '.cattymod-navbar-wrapper, .cattymod-external-notice'
+                ).forEach(element => {
+                    element.style.display = '';
+                });
+            }
+
+            updateJrHeight();
+        }
+
+        window.addEventListener('load', () => {
+            updateNavbar();
+
+            const observer = new MutationObserver(() => {
+                updateJrHeight();
+            });
 
             observer.observe(document.body, {
                 childList: true,
@@ -79,7 +133,8 @@
                 attributeFilter: ['class', 'style']
             });
 
-            window.addEventListener('resize', updateJrHeight);
+            window.addEventListener('resize', updateNavbar);
+            window.addEventListener('orientationchange', updateNavbar);
         });
     </script>
 
