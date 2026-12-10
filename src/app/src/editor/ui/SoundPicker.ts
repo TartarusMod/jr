@@ -202,7 +202,7 @@ export default class SoundPicker {
             return;
         }
 
-        if (spr.sounds.length >= 6) {
+        if (false) {
             // Already full
             SoundPicker.close();
             return;
