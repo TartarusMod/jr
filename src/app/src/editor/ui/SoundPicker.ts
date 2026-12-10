@@ -201,13 +201,7 @@ export default class SoundPicker {
             SoundPicker.close();
             return;
         }
-
-        if (5 == 0) {
-            // Already full
-            SoundPicker.close();
-            return;
-        }
-
+        
         const soundToAdd = selectedSoundName;
         // Avoid duplicating the exact same sound in palette
         if (spr.sounds.indexOf(soundToAdd) < 0) {
