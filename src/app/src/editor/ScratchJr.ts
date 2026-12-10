@@ -710,7 +710,7 @@ export default class ScratchJr {
 				} else {
 					val += newChar;
 				}
-				if ((Number(val).toString() != 'NaN') && ((Number(val) > 99) || (Number(val) < -99))) {
+				if ((Number(val).toString() != 'NaN') && ((Number(val) > 999) || (Number(val) < -999))) {
 					ScratchAudio.sndFX('boing.wav');
 				} else {
 					activeFocus!.setValue(val);
@@ -822,7 +822,7 @@ export default class ScratchJr {
         } else {
             val += c;
         }
-        if ((Number(val).toString() != 'NaN') && ((Number(val) > 99) || (Number(val) < -99))) {
+        if ((Number(val).toString() != 'NaN') && ((Number(val) > 999) || (Number(val) < -999))) {
             ScratchAudio.sndFX('boing.wav');
         } else {
             activeFocus!.setValue(val);
