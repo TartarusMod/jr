@@ -1,0 +1,38 @@
+name: Merge Scratch Jr master
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  merge:
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout Repository
+        uses: actions/checkout@v4
+        with:
+          ref: master
+          fetch-depth: 0
+
+      - name: Fetch Scratch Jr master
+        run: |
+          git fetch https://github.com/richiesamlie/ScratchJr-Desktop-Reborn.git master
+
+      - name: Configure Git
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+
+      - name: Merge Scratch Jr (ignore docs)
+        run: |
+          git merge FETCH_HEAD --no-edit -X theirs || true
+          git checkout HEAD -- docs/
+          git add docs/
+          git commit -m "Preserve docs folder" || true
+
+      - name: Push merged master
+        run: |
+          git push origin master
