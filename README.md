@@ -2,9 +2,9 @@
   <img src="docs/scratchjr-reborn-banner.jpg" alt="ScratchJr Desktop Reborn Banner" width="100%">
 </p>
 
-# CattyMod Jr
+# TartarusMod Jr
 
-> A modernized, online edition of [ScratchJr](https://scratchjr.org/) that's in-between ScratchJr and CattyMod!
+> A modernized, online edition of [ScratchJr](https://scratchjr.org/) that's in-between ScratchJr, CattyMod, And TartarusMod!
 
 [![Version](https://img.shields.io/github/v/release/richiesamlie/ScratchJr-Desktop-Reborn?color=blue&label=version)](https://github.com/richiesamlie/ScratchJr-Desktop-Reborn/releases/latest)
 [![CI](https://github.com/richiesamlie/ScratchJr-Desktop-Reborn/actions/workflows/ci.yml/badge.svg)](https://github.com/richiesamlie/ScratchJr-Desktop-Reborn/actions/workflows/ci.yml)
